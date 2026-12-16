@@ -1,0 +1,121 @@
+{
+  "source": "ep407-full.wav",
+  "source_duration": 6002.879,
+  "target_sec": 540.0,
+  "overlap_sec": 15.0,
+  "merge_overlap_sec": 30.0,
+  "cut_points": [
+    615.566,
+    1139.928,
+    1679.928,
+    2217.866,
+    2750.184,
+    3348.917,
+    3825.614,
+    4448.352,
+    4997.594,
+    5584.655
+  ],
+  "silence_count": 154,
+  "chunks": [
+    {
+      "index": 0,
+      "start": 0.0,
+      "duration": 630.566,
+      "cut_start": 0.0,
+      "cut_end": 615.566,
+      "silence_cut": false,
+      "max_new_tokens": 9340
+    },
+    {
+      "index": 1,
+      "start": 600.566,
+      "duration": 554.361,
+      "cut_start": 615.566,
+      "cut_end": 1139.928,
+      "silence_cut": true,
+      "max_new_tokens": 8274
+    },
+    {
+      "index": 2,
+      "start": 1124.928,
+      "duration": 570.0,
+      "cut_start": 1139.928,
+      "cut_end": 1679.928,
+      "silence_cut": true,
+      "max_new_tokens": 8492
+    },
+    {
+      "index": 3,
+      "start": 1664.928,
+      "duration": 567.939,
+      "cut_start": 1679.928,
+      "cut_end": 2217.866,
+      "silence_cut": true,
+      "max_new_tokens": 8464
+    },
+    {
+      "index": 4,
+      "start": 2202.866,
+      "duration": 562.318,
+      "cut_start": 2217.866,
+      "cut_end": 2750.184,
+      "silence_cut": true,
+      "max_new_tokens": 8385
+    },
+    {
+      "index": 5,
+      "start": 2735.184,
+      "duration": 628.733,
+      "cut_start": 2750.184,
+      "cut_end": 3348.917,
+      "silence_cut": true,
+      "max_new_tokens": 9315
+    },
+    {
+      "index": 6,
+      "start": 3333.917,
+      "duration": 506.697,
+      "cut_start": 3348.917,
+      "cut_end": 3825.614,
+      "silence_cut": true,
+      "max_new_tokens": 7606
+    },
+    {
+      "index": 7,
+      "start": 3810.614,
+      "duration": 652.738,
+      "cut_start": 3825.614,
+      "cut_end": 4448.352,
+      "silence_cut": true,
+      "max_new_tokens": 9651
+    },
+    {
+      "index": 8,
+      "start": 4433.352,
+      "duration": 579.242,
+      "cut_start": 4448.352,
+      "cut_end": 4997.594,
+      "silence_cut": true,
+      "max_new_tokens": 8622
+    },
+    {
+      "index": 9,
+      "start": 4982.594,
+      "duration": 617.061,
+      "cut_start": 4997.594,
+      "cut_end": 5584.655,
+      "silence_cut": true,
+      "max_new_tokens": 9151
+    },
+    {
+      "index": 10,
+      "start": 5569.655,
+      "duration": 433.224,
+      "cut_start": 5584.655,
+      "cut_end": 6002.879,
+      "silence_cut": true,
+      "max_new_tokens": 6578
+    }
+  ]
+}

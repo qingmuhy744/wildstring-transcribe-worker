@@ -1,0 +1,932 @@
+"""Stateless HTTP pull worker client and lease-heartbeat execution loop."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import mimetypes
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from wildstring_transcribe import PROTOCOL_VERSION
+from wildstring_transcribe.chunking import probe_duration
+from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
+from wildstring_transcribe.pipeline import (
+    ensure_transcription_engine,
+    run_transcription_pipeline,
+    run_voiceprint_pipeline,
+)
+from wildstring_transcribe.runtime import WorkerRuntime
+from wildstring_transcribe.schemas import ClaimedJob, CompletePayload, JobCancelledError
+from wildstring_transcribe.voiceprint import VoiceprintBackend
+
+LOGGER = logging.getLogger(__name__)
+
+MAX_AUDIO_BYTES = 1024 * 1024 * 1024
+SUPPORTED_AUDIO_CODECS = ("opus", "ogg", "mp3", "m4a", "aac", "flac", "wav")
+_RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+
+_CONTENT_TYPE_EXT = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/flac": ".flac",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+}
+
+
+class WorkerAuthError(RuntimeError):
+    """Raised when the WildString server rejects the worker token."""
+
+
+class WorkerJobError(RuntimeError):
+    """Structured job execution error carrying a protocol error_code and retryability."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "worker_internal_error",
+        retryable: bool = True,
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.retryable = bool(retryable)
+
+
+def _classify_job_error(exc: Exception) -> tuple[str, bool]:
+    if isinstance(exc, WorkerJobError):
+        return exc.error_code, exc.retryable
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "audio_decode_failed", False
+    msg = str(exc).lower()
+    if "out of memory" in msg or "cuda oom" in msg:
+        return "inference_oom", True
+    return "worker_internal_error", True
+
+
+@dataclass(slots=True, frozen=True)
+class DownloadResult:
+    """Downloaded audio path with provenance, transfer size, and SHA-256 digest."""
+
+    path: Path
+    audio_source: str
+    downloaded_bytes: int
+    sha256: str
+
+
+@dataclass(slots=True)
+class WorkerConfig:
+    """Configuration for the WildString transcription pull worker."""
+
+    server_url: str
+    token: str
+    worker_name: str
+    once: bool = False
+    poll_interval_sec: float = 30.0
+    idle_unload_sec: float = 120.0
+    lease_heartbeat_sec: float = 60.0
+    request_timeout_sec: float = 60.0
+    download_timeout_sec: float = 300.0
+    overlap_sec: float = 15.0
+    chunk_target_sec: float | None = None
+    max_audio_bytes: int = MAX_AUDIO_BYTES
+    job_types: tuple[str, ...] = ("transcribe", "voiceprint_only")
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if parts.port is not None:
+        port = parts.port
+    elif scheme == "https":
+        port = 443
+    elif scheme == "http":
+        port = 80
+    else:
+        port = 0
+    return scheme, host, port
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    return _origin_tuple(url_a) == _origin_tuple(url_b)
+
+
+def _validate_http_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        raise RuntimeError(f"Unsupported or invalid audio URL scheme: {url!r}")
+    return url
+
+
+def _guess_extension(url: str, content_type: str | None) -> str:
+    if content_type:
+        ct = content_type.split(";", 1)[0].strip().lower()
+        if ct in _CONTENT_TYPE_EXT:
+            return _CONTENT_TYPE_EXT[ct]
+        guessed = mimetypes.guess_extension(ct)
+        if guessed:
+            return guessed
+    path = urllib.parse.urlsplit(url).path
+    suffix = Path(path).suffix.lower()
+    if suffix and len(suffix) <= 8:
+        return suffix
+    return ".audio"
+
+
+class WildStringWorkerClient:
+    """HTTP Pull client talking to WildString NAS endpoints with strict token isolation."""
+
+    def __init__(
+        self,
+        server_url: str,
+        token: str,
+        worker_name: str,
+        *,
+        timeout: float = 60.0,
+        download_timeout: float = 300.0,
+        max_audio_bytes: int = MAX_AUDIO_BYTES,
+        retry_max_attempts: int = 3,
+        retry_sleep_fn: Callable[[float], None] | None = None,
+        duration_probe: Callable[[Path], float] | None = None,
+        client: Any = None,
+        cdn_client: Any = None,
+    ):
+        import httpx
+
+        self._httpx = httpx
+        self.server_url = server_url.rstrip("/")
+        self.token = token
+        self.worker_name = worker_name
+        self.timeout = float(timeout)
+        self.download_timeout = float(download_timeout)
+        self.max_audio_bytes = int(max_audio_bytes)
+        self.retry_max_attempts = max(1, int(retry_max_attempts))
+        self._retry_sleep = retry_sleep_fn if retry_sleep_fn is not None else time.sleep
+        self._duration_probe = duration_probe
+
+        self._owns_nas_client = client is None
+        self._nas_client = (
+            client
+            if client is not None
+            else httpx.Client(timeout=self.timeout, follow_redirects=False)
+        )
+        self._owns_cdn_client = cdn_client is None and client is None
+        self._cdn_client = (
+            cdn_client
+            if cdn_client is not None
+            else (
+                client
+                if client is not None
+                else httpx.Client(timeout=self.download_timeout, follow_redirects=True)
+            )
+        )
+
+    def _auth_headers(self, *, idempotency_key: str | None = None) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "X-WildString-Worker-Protocol": str(PROTOCOL_VERSION),
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        return headers
+
+    def _retry_delay_sec(self, resp: Any | None, attempt: int) -> float:
+        if resp is not None:
+            raw = (resp.headers.get("Retry-After") or "").strip()
+            if raw:
+                try:
+                    return max(0.0, min(30.0, float(raw)))
+                except ValueError:
+                    pass
+        return min(30.0, float(2**attempt))
+
+    def _post_with_retry(
+        self,
+        url: str,
+        *,
+        payload: dict[str, Any],
+        timeout: float,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        headers = self._auth_headers(idempotency_key=idempotency_key)
+        last_exc: Exception | None = None
+        for attempt in range(self.retry_max_attempts):
+            try:
+                resp = self._nas_client.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            except (self._httpx.TransportError, self._httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt + 1 >= self.retry_max_attempts:
+                    raise
+                delay = self._retry_delay_sec(None, attempt)
+                LOGGER.warning(
+                    "Transient network error posting to %s (%s); retrying in %.1fs",
+                    url,
+                    exc,
+                    delay,
+                )
+                self._retry_sleep(delay)
+                continue
+
+            if resp.status_code in _RETRYABLE_HTTP_STATUS and attempt + 1 < self.retry_max_attempts:
+                delay = self._retry_delay_sec(resp, attempt)
+                LOGGER.warning(
+                    "HTTP %s from %s; retrying in %.1fs",
+                    resp.status_code,
+                    url,
+                    delay,
+                )
+                self._retry_sleep(delay)
+                continue
+            return resp
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Exhausted retries posting to {url}")
+
+    def _api_url(self, path: str) -> str:
+        return f"{self.server_url}{path}"
+
+    def claim_job(self, capabilities: dict[str, Any]) -> ClaimedJob | None:
+        resp = self._nas_client.post(
+            self._api_url("/api/v1/podcasts/transcription-jobs/claim"),
+            json={
+                "worker_name": self.worker_name,
+                "protocol_version": PROTOCOL_VERSION,
+                "capabilities": capabilities,
+            },
+            headers=self._auth_headers(),
+            timeout=self.timeout,
+        )
+        if resp.status_code in (401, 403):
+            raise WorkerAuthError(f"Worker authentication failed (HTTP {resp.status_code})")
+        if resp.status_code == 204:
+            return None
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Claim failed with HTTP {resp.status_code}: {resp.text}")
+
+        if not resp.content:
+            return None
+        data = resp.json()
+        if not data:
+            return None
+        if "job" in data:
+            if data["job"] is None:
+                return None
+            raw_job = data["job"]
+        elif data.get("job_id") or data.get("id"):
+            raw_job = data
+        else:
+            return None
+        return ClaimedJob.from_dict(raw_job)
+
+    def download_audio(self, job: ClaimedJob, dest_dir: Path) -> Path:
+        return self.download_audio_with_metadata(job, dest_dir).path
+
+    def download_audio_with_metadata(self, job: ClaimedJob, dest_dir: Path) -> DownloadResult:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        cdn_error: Exception | None = None
+        nas_error: Exception | None = None
+
+        if job.audio_fetch_mode != "nas_only" and job.source_audio_url:
+            try:
+                _validate_http_url(job.source_audio_url)
+                path, nbytes, sha256_hex, _ = self._download_stream(
+                    url=job.source_audio_url,
+                    dest_dir=dest_dir,
+                    client=self._cdn_client,
+                    headers={"User-Agent": "wildstring-transcribe-worker/0.1"},
+                    stem="source_audio",
+                )
+                if job.audio_sha256 and sha256_hex != job.audio_sha256:
+                    path.unlink(missing_ok=True)
+                    raise WorkerJobError(
+                        f"Direct RSS audio SHA-256 mismatch (expected {job.audio_sha256[:12]}, "
+                        f"got {sha256_hex[:12]}; possible DAI or re-upload)",
+                        error_code="audio_checksum_mismatch",
+                        retryable=True,
+                    )
+                if (
+                    job.audio_sha256 is None
+                    and job.audio_duration_sec is not None
+                    and job.nas_audio_url
+                ):
+                    probe = self._duration_probe or probe_duration
+                    try:
+                        actual_dur = probe(path)
+                    except Exception as probe_exc:
+                        LOGGER.debug("Skipping RSS duration drift check: %s", probe_exc)
+                    else:
+                        tolerance = max(5.0, float(job.audio_duration_sec) * 0.05)
+                        if abs(actual_dur - float(job.audio_duration_sec)) > tolerance:
+                            path.unlink(missing_ok=True)
+                            raise WorkerJobError(
+                                f"Direct RSS audio duration drift (expected {job.audio_duration_sec:.1f}s, "
+                                f"got {actual_dur:.1f}s; possible DAI)",
+                                error_code="audio_checksum_mismatch",
+                                retryable=True,
+                            )
+                return DownloadResult(
+                    path=path,
+                    audio_source="rss_direct",
+                    downloaded_bytes=nbytes,
+                    sha256=sha256_hex,
+                )
+            except Exception as exc:
+                cdn_error = exc
+                LOGGER.warning(
+                    "Direct CDN download unusable for job %s (%s); attempting NAS fallback",
+                    job.job_id,
+                    exc,
+                )
+
+        if job.nas_audio_url:
+            try:
+                result = self._download_nas_audio(job.nas_audio_url, dest_dir)
+                if (
+                    result.audio_source == "nas_original"
+                    and job.audio_sha256
+                    and result.sha256 != job.audio_sha256
+                ):
+                    result.path.unlink(missing_ok=True)
+                    raise WorkerJobError(
+                        f"NAS original audio SHA-256 mismatch (expected {job.audio_sha256[:12]}, "
+                        f"got {result.sha256[:12]})",
+                        error_code="audio_checksum_mismatch",
+                        retryable=True,
+                    )
+                return result
+            except WorkerAuthError:
+                raise
+            except Exception as exc:
+                nas_error = exc
+
+        if isinstance(nas_error, WorkerJobError):
+            raise nas_error
+        if isinstance(cdn_error, WorkerJobError) and nas_error is None:
+            raise cdn_error
+        raise WorkerJobError(
+            f"Unable to download audio for job {job.job_id} "
+            f"(cdn_error={cdn_error!r}, nas_error={nas_error!r})",
+            error_code="audio_download_failed",
+            retryable=True,
+        )
+
+    def _download_nas_audio(self, nas_audio_url: str, dest_dir: Path) -> DownloadResult:
+        current_url = urllib.parse.urljoin(f"{self.server_url}/", nas_audio_url)
+        _validate_http_url(current_url)
+        if not _same_origin(current_url, self.server_url):
+            raise RuntimeError(
+                f"Refusing to send worker token to non-same-origin URL: {current_url}"
+            )
+
+        for _ in range(6):
+            headers = (
+                self._auth_headers()
+                if _same_origin(current_url, self.server_url)
+                else {"User-Agent": "wildstring-transcribe-worker/0.1"}
+            )
+            with self._nas_client.stream(
+                "GET",
+                current_url,
+                headers=headers,
+                timeout=self.download_timeout,
+                follow_redirects=False,
+            ) as resp:
+                if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
+                    current_url = urllib.parse.urljoin(current_url, resp.headers["Location"])
+                    _validate_http_url(current_url)
+                    continue
+                if resp.status_code in (401, 403):
+                    raise WorkerAuthError(f"NAS audio access denied (HTTP {resp.status_code})")
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"NAS audio download returned HTTP {resp.status_code}")
+                path, nbytes, sha256_hex = self._write_response_to_file(
+                    resp,
+                    current_url,
+                    dest_dir,
+                    stem="nas_audio",
+                )
+                mode_hdr = (resp.headers.get("X-Wildstring-Audio-Mode") or "").strip().lower()
+                if mode_hdr == "compact":
+                    source_kind = "nas_compact"
+                elif mode_hdr == "original":
+                    source_kind = "nas_original"
+                else:
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(current_url).query)
+                    ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    is_compact = query.get("compact") == ["1"] and ct in {
+                        "audio/ogg",
+                        "audio/opus",
+                    }
+                    source_kind = "nas_compact" if is_compact else "nas_original"
+                return DownloadResult(
+                    path=path,
+                    audio_source=source_kind,
+                    downloaded_bytes=nbytes,
+                    sha256=sha256_hex,
+                )
+
+        raise RuntimeError("Too many redirects while downloading NAS audio")
+
+    def _download_stream(
+        self,
+        *,
+        url: str,
+        dest_dir: Path,
+        client: Any,
+        headers: dict[str, str],
+        stem: str,
+    ) -> tuple[Path, int, str, str]:
+        with client.stream(
+            "GET",
+            url,
+            headers=headers,
+            timeout=self.download_timeout,
+        ) as resp:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Download from {url} failed with HTTP {resp.status_code}")
+            final_url = str(resp.url or url)
+            path, nbytes, sha256_hex = self._write_response_to_file(
+                resp, final_url, dest_dir, stem=stem
+            )
+            return path, nbytes, sha256_hex, final_url
+
+    def _write_response_to_file(
+        self,
+        resp: Any,
+        final_url: str,
+        dest_dir: Path,
+        *,
+        stem: str,
+    ) -> tuple[Path, int, str]:
+        content_length = resp.headers.get("Content-Length")
+        if (
+            content_length
+            and content_length.isdigit()
+            and int(content_length) > self.max_audio_bytes
+        ):
+            raise RuntimeError(
+                f"Remote audio exceeds max_audio_bytes ({content_length} > {self.max_audio_bytes})"
+            )
+
+        ext = _guess_extension(final_url, resp.headers.get("Content-Type"))
+        dest_path = dest_dir / f"{stem}{ext}"
+        part_path = dest_dir / f"{stem}{ext}.part"
+        total_bytes = 0
+        digest = hashlib.sha256()
+        try:
+            with part_path.open("wb") as fh:
+                for chunk in resp.iter_bytes():
+                    if chunk:
+                        total_bytes += len(chunk)
+                        if total_bytes > self.max_audio_bytes:
+                            raise RuntimeError(
+                                f"Downloaded audio exceeded max_audio_bytes ({self.max_audio_bytes})"
+                            )
+                        digest.update(chunk)
+                        fh.write(chunk)
+            if total_bytes <= 0:
+                raise RuntimeError(f"Downloaded empty audio response from {final_url}")
+            part_path.replace(dest_path)
+            return dest_path, total_bytes, digest.hexdigest()
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            raise
+
+    def report_progress(
+        self,
+        job_id: str,
+        *,
+        stage: str,
+        chunk: int,
+        total_chunks: int,
+        elapsed_sec: float,
+    ) -> None:
+        try:
+            resp = self._nas_client.post(
+                self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/progress"),
+                json={
+                    "worker_name": self.worker_name,
+                    "stage": stage,
+                    "chunk": int(chunk),
+                    "total_chunks": int(total_chunks),
+                    "elapsed_sec": round(float(elapsed_sec), 2),
+                },
+                headers=self._auth_headers(),
+                timeout=self.timeout,
+            )
+            if resp.status_code in (401, 403):
+                raise WorkerAuthError(f"Progress update unauthorized (HTTP {resp.status_code})")
+            if resp.status_code == 409:
+                raise JobCancelledError(
+                    f"Job {job_id} lease lost or cancelled (HTTP 409): {resp.text}"
+                )
+            if resp.status_code >= 400:
+                LOGGER.warning(
+                    "Progress update for job %s returned HTTP %s: %s",
+                    job_id,
+                    resp.status_code,
+                    resp.text,
+                )
+                return
+            if resp.content:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and body.get("cancelled") is True:
+                    raise JobCancelledError(f"Job {job_id} cancelled by server")
+        except (WorkerAuthError, JobCancelledError):
+            raise
+        except Exception as exc:
+            LOGGER.warning("Transient error reporting progress for job %s: %s", job_id, exc)
+
+    def complete_job(self, job_id: str, payload: CompletePayload) -> dict[str, Any]:
+        resp = self._post_with_retry(
+            self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/complete"),
+            payload=payload.to_worker_dict(),
+            timeout=max(self.timeout, 120.0),
+            idempotency_key=f"{job_id}:complete:{self.worker_name}",
+        )
+        if resp.status_code in (401, 403):
+            raise WorkerAuthError(f"Complete call unauthorized (HTTP {resp.status_code})")
+        if resp.status_code == 409:
+            raise JobCancelledError(
+                f"Complete rejected because job {job_id} lease was lost or cancelled (HTTP 409)"
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Complete call failed with HTTP {resp.status_code}: {resp.text}")
+        if not resp.content:
+            return {}
+        return resp.json()
+
+    def fail_job(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        error_code: str = "worker_internal_error",
+        retryable: bool = True,
+    ) -> None:
+        try:
+            resp = self._post_with_retry(
+                self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/fail"),
+                payload={
+                    "worker_name": self.worker_name,
+                    "error_code": str(error_code),
+                    "error": str(error)[:2000],
+                    "retryable": bool(retryable),
+                },
+                timeout=self.timeout,
+                idempotency_key=f"{job_id}:fail:{self.worker_name}",
+            )
+            if resp.status_code >= 400:
+                LOGGER.warning(
+                    "Fail report for job %s returned HTTP %s: %s",
+                    job_id,
+                    resp.status_code,
+                    resp.text,
+                )
+        except Exception as exc:
+            LOGGER.warning("Failed to report error for job %s: %s", job_id, exc)
+
+    def close(self) -> None:
+        if self._owns_nas_client and self._nas_client is not None:
+            self._nas_client.close()
+            self._nas_client = None
+        if self._owns_cdn_client and self._cdn_client is not None:
+            self._cdn_client.close()
+            self._cdn_client = None
+
+
+class _LeaseHeartbeat:
+    """Background lease-renewal thread emitting periodic progress heartbeats."""
+
+    def __init__(
+        self,
+        client: WildStringWorkerClient,
+        job_id: str,
+        interval_sec: float,
+        cancel_event: threading.Event,
+    ):
+        self._client = client
+        self._job_id = job_id
+        self._interval = max(1.0, float(interval_sec))
+        self._cancel_event = cancel_event
+        self._lock = threading.Lock()
+        self._stage = "downloading"
+        self._chunk = 0
+        self._total_chunks = 0
+        self._started = time.monotonic()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def update(self, stage: str, chunk: int, total_chunks: int) -> None:
+        with self._lock:
+            self._stage = stage
+            self._chunk = chunk
+            self._total_chunks = total_chunks
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"lease-heartbeat-{self._job_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            with self._lock:
+                stage = self._stage
+                chunk = self._chunk
+                total_chunks = self._total_chunks
+            try:
+                self._client.report_progress(
+                    self._job_id,
+                    stage=stage,
+                    chunk=chunk,
+                    total_chunks=total_chunks,
+                    elapsed_sec=time.monotonic() - self._started,
+                )
+            except JobCancelledError:
+                self._cancel_event.set()
+                self._stop.set()
+                return
+            except WorkerAuthError:
+                self._stop.set()
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def process_claimed_job(
+    job: ClaimedJob,
+    config: WorkerConfig,
+    client: WildStringWorkerClient,
+    transcriber: TranscriptionEngine | ChunkTranscriber | None,
+    runtime: WorkerRuntime,
+    voiceprint_extractor: VoiceprintBackend | None = None,
+) -> dict[str, Any]:
+    """Download audio, execute transcribe or voiceprint_only pipeline, and submit completion."""
+    interval = config.lease_heartbeat_sec
+    if job.lease_sec > 0:
+        interval = min(interval, max(5.0, job.lease_sec / 3.0))
+
+    cancel_event = threading.Event()
+    heartbeat = _LeaseHeartbeat(
+        client, job.job_id, interval_sec=interval, cancel_event=cancel_event
+    )
+    heartbeat.start()
+    temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-job-{job.job_id}-"))
+
+    try:
+        if job.job_type == "voiceprint_only":
+            if voiceprint_extractor is None:
+                raise WorkerJobError(
+                    f"Job {job.job_id} requires a voiceprint backend, but none is configured",
+                    error_code="missing_voiceprint_backend",
+                    retryable=False,
+                )
+            if not job.input_segments:
+                raise WorkerJobError(
+                    f"Voiceprint-only job {job.job_id} missing input_segments",
+                    error_code="missing_input_segments",
+                    retryable=False,
+                )
+        elif job.job_type == "transcribe":
+            if transcriber is None:
+                raise WorkerJobError(
+                    f"Job {job.job_id} requires a transcription engine, but worker is voiceprint-only",
+                    error_code="unsupported_job_type",
+                    retryable=False,
+                )
+        else:
+            raise WorkerJobError(
+                f"Unsupported job_type: {job.job_type!r}",
+                error_code="unsupported_job_type",
+                retryable=False,
+            )
+
+        download = client.download_audio_with_metadata(job, temp_dir)
+        reported_sha256 = download.sha256 if download.audio_source != "nas_compact" else None
+
+        def on_progress(stage: str, chunk: int, total_chunks: int, elapsed_sec: float) -> None:
+            heartbeat.update(stage, chunk, total_chunks)
+            try:
+                client.report_progress(
+                    job.job_id,
+                    stage=stage,
+                    chunk=chunk,
+                    total_chunks=total_chunks,
+                    elapsed_sec=elapsed_sec,
+                )
+            except JobCancelledError:
+                cancel_event.set()
+                raise
+
+        if job.job_type == "voiceprint_only":
+            if voiceprint_extractor is None:
+                raise WorkerJobError(
+                    f"Job {job.job_id} requires a voiceprint backend, but none is configured",
+                    error_code="missing_voiceprint_backend",
+                    retryable=False,
+                )
+            payload = run_voiceprint_pipeline(
+                download.path,
+                job.input_segments,
+                voiceprint_extractor,
+                runtime,
+                hotwords=job.hotwords,
+                work_dir=temp_dir / "work",
+                resolve_speakers_locally=False,
+                worker_name=config.worker_name,
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+                audio_source=download.audio_source,
+                downloaded_bytes=download.downloaded_bytes,
+                audio_sha256=reported_sha256,
+            )
+        else:
+            if transcriber is None:
+                raise WorkerJobError(
+                    f"Job {job.job_id} requires a transcription engine, but worker is voiceprint-only",
+                    error_code="unsupported_job_type",
+                    retryable=False,
+                )
+            effective_vp = voiceprint_extractor if job.extract_voiceprints else None
+            payload = run_transcription_pipeline(
+                download.path,
+                transcriber,
+                runtime,
+                voiceprint_extractor=effective_vp,
+                hotwords=job.hotwords,
+                prompt=job.prompt,
+                chunk_target_sec=job.chunk_target_sec or config.chunk_target_sec,
+                overlap_sec=config.overlap_sec,
+                work_dir=temp_dir / "work",
+                resolve_speakers_locally=False,
+                worker_name=config.worker_name,
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+                audio_source=download.audio_source,
+                downloaded_bytes=download.downloaded_bytes,
+                audio_sha256=reported_sha256,
+                language=job.language,
+                extra_options=job.extra_options,
+            )
+        return client.complete_job(job.job_id, payload)
+    except (WorkerAuthError, JobCancelledError):
+        raise
+    except Exception as exc:
+        error_code, retryable = _classify_job_error(exc)
+        client.fail_job(job.job_id, str(exc), error_code=error_code, retryable=retryable)
+        raise
+    finally:
+        heartbeat.stop()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def run_worker_loop(
+    config: WorkerConfig,
+    client: WildStringWorkerClient,
+    transcriber: TranscriptionEngine | ChunkTranscriber | None,
+    runtime: WorkerRuntime,
+    voiceprint_extractor: VoiceprintBackend | None = None,
+    *,
+    stop_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> int:
+    """Run the stateless HTTP pull worker loop until once=True or shutdown signal."""
+    stop = stop_event or threading.Event()
+    prev_sigint = None
+    prev_sigterm = None
+    engine = ensure_transcription_engine(transcriber) if transcriber is not None else None
+
+    effective_job_types: list[str] = []
+    for jt in config.job_types:
+        if jt == "transcribe" and engine is not None and jt not in effective_job_types:
+            effective_job_types.append(jt)
+        elif (
+            jt == "voiceprint_only"
+            and voiceprint_extractor is not None
+            and jt not in effective_job_types
+        ):
+            effective_job_types.append(jt)
+    if not effective_job_types:
+        raise ValueError(
+            "Worker has no runnable job types (configure a transcription engine and/or voiceprint backend)"
+        )
+
+    if threading.current_thread() is threading.main_thread():
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            stop.set()
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    capabilities = {
+        "job_types": effective_job_types,
+        "engines": [engine.engine_id] if engine is not None else [],
+        "engine": engine.engine_id if engine is not None else None,
+        "backend": engine.engine_id if engine is not None else None,
+        "device": runtime.device,
+        "dtype": runtime.dtype,
+        "chunk_target_sec": config.chunk_target_sec or runtime.chunk_target_sec,
+        "voiceprint": voiceprint_extractor is not None,
+        "voiceprint_backend": (
+            voiceprint_extractor.embedder_id if voiceprint_extractor is not None else None
+        ),
+        "voiceprint_backends": (
+            [voiceprint_extractor.embedder_id] if voiceprint_extractor is not None else []
+        ),
+        "voiceprint_model": (
+            voiceprint_extractor.embedding_model_id if voiceprint_extractor is not None else None
+        ),
+        "audio_codecs": list(SUPPORTED_AUDIO_CODECS),
+        "prefer_compact_nas_audio": True,
+    }
+
+    last_active = time.monotonic()
+    models_active = False
+
+    def _unload_all() -> None:
+        nonlocal models_active
+        if engine is not None:
+            engine.unload()
+        if voiceprint_extractor is not None:
+            voiceprint_extractor.unload()
+        models_active = False
+
+    try:
+        while not stop.is_set():
+            job = client.claim_job(capabilities)
+            if job is not None:
+                models_active = True
+                try:
+                    process_claimed_job(
+                        job,
+                        config,
+                        client,
+                        engine,
+                        runtime,
+                        voiceprint_extractor=voiceprint_extractor,
+                    )
+                except WorkerAuthError:
+                    raise
+                except JobCancelledError as exc:
+                    LOGGER.info("Job %s stopped by server: %s", job.job_id, exc)
+                except Exception as exc:
+                    LOGGER.exception("Job %s failed: %s", job.job_id, exc)
+                finally:
+                    last_active = time.monotonic()
+                if config.once:
+                    break
+                continue
+
+            if config.once:
+                break
+
+            if models_active and (time.monotonic() - last_active) >= config.idle_unload_sec:
+                LOGGER.info("Unloading idle models after %.0fs", config.idle_unload_sec)
+                _unload_all()
+
+            if sleep_fn is not None:
+                sleep_fn(config.poll_interval_sec)
+            else:
+                stop.wait(timeout=config.poll_interval_sec)
+
+        return 0
+    finally:
+        _unload_all()
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)

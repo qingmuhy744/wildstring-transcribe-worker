@@ -1,0 +1,418 @@
+"""Pure data schemas and WildString serialization helpers."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+from wildstring_transcribe import EMBEDDING_MODEL_ID, PROTOCOL_VERSION
+
+
+@dataclass(slots=True)
+class ChunkSpec:
+    """Single audio chunk slice plan with overlap and cut boundaries."""
+
+    index: int
+    start: float
+    duration: float
+    cut_start: float
+    cut_end: float
+    silence_cut: bool
+    max_new_tokens: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "start": self.start,
+            "duration": self.duration,
+            "cut_start": self.cut_start,
+            "cut_end": self.cut_end,
+            "silence_cut": self.silence_cut,
+            "max_new_tokens": self.max_new_tokens,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ChunkSpec:
+        return cls(
+            index=int(data["index"]),
+            start=float(data["start"]),
+            duration=float(data["duration"]),
+            cut_start=float(data["cut_start"]),
+            cut_end=float(data["cut_end"]),
+            silence_cut=bool(data["silence_cut"]),
+            max_new_tokens=int(data["max_new_tokens"]),
+        )
+
+
+@dataclass(slots=True)
+class ChunkPlan:
+    """Full episode chunking plan."""
+
+    source: str
+    source_duration: float
+    target_sec: float
+    overlap_sec: float
+    merge_overlap_sec: float
+    cut_points: list[float]
+    silence_count: int
+    chunks: list[ChunkSpec]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "source_duration": self.source_duration,
+            "target_sec": self.target_sec,
+            "overlap_sec": self.overlap_sec,
+            "merge_overlap_sec": self.merge_overlap_sec,
+            "cut_points": list(self.cut_points),
+            "silence_count": self.silence_count,
+            "chunks": [c.to_dict() for c in self.chunks],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ChunkPlan:
+        return cls(
+            source=str(data["source"]),
+            source_duration=float(data["source_duration"]),
+            target_sec=float(data["target_sec"]),
+            overlap_sec=float(data["overlap_sec"]),
+            merge_overlap_sec=float(
+                data.get("merge_overlap_sec", float(data["overlap_sec"]) * 2.0)
+            ),
+            cut_points=[float(x) for x in data.get("cut_points", [])],
+            silence_count=int(data.get("silence_count", 0)),
+            chunks=[ChunkSpec.from_dict(c) for c in data.get("chunks", [])],
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class TranscriptSegment:
+    """Normalized diarized transcript segment."""
+
+    start: float
+    end: float
+    speaker: str
+    text: str
+    chunk: int | None = None
+    cluster_id: str | None = None
+    confidence: float | None = None
+
+    def to_player_dict(self) -> dict[str, Any]:
+        return {
+            "start": round(float(self.start), 3),
+            "end": round(float(self.end), 3),
+            "speaker": str(self.speaker),
+            "text": str(self.text).strip(),
+        }
+
+    def to_protocol_dict(self) -> dict[str, Any]:
+        out = self.to_player_dict()
+        if self.chunk is not None:
+            out["chunk"] = self.chunk
+        if self.cluster_id is not None:
+            out["cluster_id"] = self.cluster_id
+        if self.confidence is not None:
+            out["confidence"] = round(float(self.confidence), 4)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TranscriptSegment:
+        raw_chunk = data.get("chunk")
+        raw_cluster = data.get("cluster_id")
+        raw_conf = data.get("confidence")
+        return cls(
+            start=float(data["start"]),
+            end=float(data["end"]),
+            speaker=str(data.get("speaker") or "说话人"),
+            text=str(data.get("text") or "").strip(),
+            chunk=int(raw_chunk) if raw_chunk is not None else None,
+            cluster_id=str(raw_cluster) if raw_cluster else None,
+            confidence=float(raw_conf) if raw_conf is not None else None,
+        )
+
+
+@dataclass(slots=True)
+class ClusterEmbedding:
+    """Duration-weighted L2-normalized speaker centroid for a single chunk cluster."""
+
+    cluster_id: str
+    chunk: int
+    speaker: str
+    n: int
+    duration: float
+    embedding: list[float]
+    embedding_model: str = EMBEDDING_MODEL_ID
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cluster_id": self.cluster_id,
+            "chunk": self.chunk,
+            "speaker": self.speaker,
+            "n": self.n,
+            "duration": self.duration,
+            "embedding": list(self.embedding),
+            "embedding_model": self.embedding_model,
+        }
+
+
+@dataclass(slots=True, frozen=True)
+class CueCandidate:
+    """Detected self-introduction or host-introduction cue in transcript text."""
+
+    name: str
+    kind: str
+    start: float
+    end: float
+    chunk: int | None
+    speaker: str
+    cluster_id: str | None
+    text: str
+
+
+@dataclass(slots=True)
+class CueSeed:
+    """Single-utterance voiceprint seed anchored to a detected name cue."""
+
+    name: str
+    kind: str
+    start: float
+    end: float
+    chunk: int | None
+    speaker: str
+    cluster_id: str | None
+    text: str
+    embedding: list[float]
+    embedding_model: str = EMBEDDING_MODEL_ID
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "start": self.start,
+            "end": self.end,
+            "chunk": self.chunk,
+            "speaker": self.speaker,
+            "cluster_id": self.cluster_id,
+            "text": self.text,
+            "embedding": list(self.embedding),
+            "embedding_model": self.embedding_model,
+        }
+
+
+@dataclass(slots=True)
+class ChunkMetric:
+    """Per-chunk inference metrics."""
+
+    index: int
+    duration_sec: float
+    wall_sec: float
+    prompt_tokens: int
+    generated_tokens: int
+    max_new_tokens: int
+    segment_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "duration_sec": round(float(self.duration_sec), 3),
+            "wall_sec": round(float(self.wall_sec), 3),
+            "prompt_tokens": self.prompt_tokens,
+            "generated_tokens": self.generated_tokens,
+            "max_new_tokens": self.max_new_tokens,
+            "segment_count": self.segment_count,
+        }
+
+
+@dataclass(slots=True)
+class EngineResult:
+    """Normalized intermediate output produced by any TranscriptionEngine."""
+
+    segments: list[TranscriptSegment]
+    transcription_model: str
+    backend_name: str
+    total_chunks: int = 1
+    chunk_metrics: list[ChunkMetric] = field(default_factory=list)
+    chunk_plan: ChunkPlan | None = None
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when the server cancels a job or revokes its active lease."""
+
+
+@dataclass(slots=True)
+class PipelineMetrics:
+    """Summary metrics for a transcription or voiceprint job."""
+
+    audio_duration_sec: float
+    total_chunks: int
+    elapsed_sec: float
+    realtime_factor: float
+    backend: str
+    device: str
+    dtype: str
+    transcription_model: str | None
+    embedding_model: str | None
+    peak_vram_mib: int | None
+    chunk_metrics: list[ChunkMetric] = field(default_factory=list)
+    embedding_dim: int | None = None
+    audio_source: str = "local"
+    downloaded_bytes: int | None = None
+    audio_sha256: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "audio_duration_sec": round(float(self.audio_duration_sec), 3),
+            "total_chunks": self.total_chunks,
+            "elapsed_sec": round(float(self.elapsed_sec), 3),
+            "realtime_factor": round(float(self.realtime_factor), 2),
+            "backend": self.backend,
+            "device": self.device,
+            "dtype": self.dtype,
+            "transcription_model": self.transcription_model,
+            "embedding_model": self.embedding_model,
+            "embedding_dim": self.embedding_dim,
+            "audio_source": self.audio_source,
+            "downloaded_bytes": self.downloaded_bytes,
+            "audio_sha256": self.audio_sha256,
+            "peak_vram_mib": self.peak_vram_mib,
+            "chunk_metrics": [m.to_dict() for m in self.chunk_metrics],
+        }
+
+
+@dataclass(slots=True)
+class CompletePayload:
+    """Structured output returned locally or uploaded via Worker Protocol v1."""
+
+    protocol_version: int
+    transcription_model: str | None
+    embedding_model: str | None
+    segments: list[TranscriptSegment]
+    cluster_embeddings: dict[str, ClusterEmbedding]
+    cue_seeds: list[CueSeed]
+    metrics: PipelineMetrics
+    job_type: str = "transcribe"
+    worker_name: str | None = None
+    speaker_map: dict[str, str] | None = None
+    chunk_plan: ChunkPlan | None = None
+
+    def to_worker_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "protocol_version": int(self.protocol_version or PROTOCOL_VERSION),
+            "job_type": self.job_type,
+            "transcription_model": self.transcription_model,
+            "embedding_model": self.embedding_model,
+            "segments": [s.to_protocol_dict() for s in self.segments],
+            "cluster_embeddings": {k: v.to_dict() for k, v in self.cluster_embeddings.items()},
+            "cue_seeds": [c.to_dict() for c in self.cue_seeds],
+            "metrics": self.metrics.to_dict(),
+        }
+        if self.worker_name is not None:
+            payload["worker_name"] = self.worker_name
+        return payload
+
+    def to_local_dict(self) -> dict[str, Any]:
+        payload = self.to_worker_dict()
+        payload["speaker_map"] = dict(self.speaker_map or {})
+        payload["chunks"] = self.chunk_plan.to_dict() if self.chunk_plan is not None else None
+        return payload
+
+
+@dataclass(slots=True)
+class ClaimedJob:
+    """Transcription or voiceprint-only job leased from a WildString server."""
+
+    job_id: str
+    episode_id: str
+    source_audio_url: str | None
+    nas_audio_url: str | None
+    hotwords: list[str] = field(default_factory=list)
+    chunk_target_sec: float | None = None
+    lease_sec: int = 600
+    prompt: str | None = None
+    audio_fetch_mode: str = "source_first"
+    audio_sha256: str | None = None
+    audio_duration_sec: float | None = None
+    job_type: str = "transcribe"
+    extract_voiceprints: bool = True
+    input_segments: list[TranscriptSegment] = field(default_factory=list)
+    language: str | None = None
+    extra_options: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ClaimedJob:
+        raw_job_id = data.get("job_id") or data.get("id")
+        if not raw_job_id:
+            raise ValueError("Claimed job payload missing 'job_id'")
+        raw_episode_id = data.get("episode_id")
+        if not raw_episode_id:
+            raise ValueError("Claimed job payload missing 'episode_id'")
+        chunk_target = data.get("chunk_target_sec")
+        fetch_mode = str(data.get("audio_fetch_mode") or "source_first").strip().lower()
+        if fetch_mode not in {"source_first", "nas_only"}:
+            fetch_mode = "source_first"
+        job_type = str(data.get("job_type") or "transcribe").strip().lower()
+        if job_type not in {"transcribe", "voiceprint_only"}:
+            raise ValueError(f"Unsupported job_type: {job_type!r}")
+        raw_sha = data.get("audio_sha256")
+        audio_sha256 = str(raw_sha).strip().lower() if raw_sha and str(raw_sha).strip() else None
+        raw_dur = data.get("audio_duration_sec")
+        audio_duration_sec = float(raw_dur) if raw_dur is not None else None
+        raw_extract_vp = data.get("extract_voiceprints")
+        extract_voiceprints = True if raw_extract_vp is None else bool(raw_extract_vp)
+        raw_input_segs = data.get("input_segments") or []
+        input_segments = [
+            TranscriptSegment.from_dict(item) for item in raw_input_segs if isinstance(item, dict)
+        ]
+        raw_extra = data.get("extra_options")
+        extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+        raw_lang = data.get("language")
+        language = str(raw_lang).strip() if raw_lang and str(raw_lang).strip() else None
+        return cls(
+            job_id=str(raw_job_id),
+            episode_id=str(raw_episode_id),
+            source_audio_url=(
+                str(data["source_audio_url"]) if data.get("source_audio_url") else None
+            ),
+            nas_audio_url=str(data["nas_audio_url"]) if data.get("nas_audio_url") else None,
+            hotwords=[str(w).strip() for w in (data.get("hotwords") or []) if str(w).strip()],
+            chunk_target_sec=float(chunk_target) if chunk_target is not None else None,
+            lease_sec=int(data.get("lease_sec") or 600),
+            prompt=str(data["prompt"]) if data.get("prompt") else None,
+            audio_fetch_mode=fetch_mode,
+            audio_sha256=audio_sha256,
+            audio_duration_sec=audio_duration_sec,
+            job_type=job_type,
+            extract_voiceprints=extract_voiceprints,
+            input_segments=input_segments,
+            language=language,
+            extra_options=extra_options,
+        )
+
+
+def validate_player_segments(segments: list[TranscriptSegment]) -> list[dict[str, Any]]:
+    """Filter, sort, and validate segments for WildString Web and Android local parsers.
+
+    WildString Web (`podcast-transcript.tsx`) and Android (`PodcastTranscript.kt`) reject the
+    entire `segments.json` if any row has `start < 0`, `end <= start`, non-finite timestamps,
+    non-string speaker, or empty/whitespace text.
+    """
+    valid_rows: list[tuple[float, float, str, str]] = []
+    for seg in segments:
+        if not (math.isfinite(seg.start) and math.isfinite(seg.end)):
+            continue
+        start = round(max(0.0, float(seg.start)), 3)
+        end = round(float(seg.end), 3)
+        if end <= start:
+            continue
+        text = str(seg.text).strip()
+        if not text:
+            continue
+        speaker = str(seg.speaker).strip() or "说话人"
+        valid_rows.append((start, end, speaker, text))
+
+    valid_rows.sort(key=lambda row: (row[0], row[1]))
+    return [
+        {"start": start, "end": end, "speaker": speaker, "text": text}
+        for start, end, speaker, text in valid_rows
+    ]

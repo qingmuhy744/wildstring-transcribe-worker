@@ -1,0 +1,35 @@
+name: 功能建议
+description: 提出新能力或跨平台体验改进建议
+title: "[Feature]: "
+labels: ["enhancement", "triage:needed"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块
+      multiple: true
+      options:
+        - CLI / 离线输出
+        - Pull Worker / 协议
+        - 切分与合并
+        - 转写后端
+        - 声纹提取
+        - 文档 / 部署
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      placeholder: 描述你现在遇到什么不便，为什么需要这个能力
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方式
+      placeholder: 你希望命令行参数、协议字段或行为长什么样（可选）
+    validations:
+      required: false

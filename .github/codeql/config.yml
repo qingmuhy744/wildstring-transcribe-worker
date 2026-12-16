@@ -1,0 +1,11 @@
+name: WildString Transcribe Worker security and quality
+
+queries:
+  - uses: security-and-quality
+
+paths-ignore:
+  - .cache
+  - pretrained
+  - runs
+  - "**/.venv/**"
+  - "**/build/**"

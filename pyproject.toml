@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wildstring-transcribe-worker"
+version = "0.1.0"
+description = "Cross-platform podcast transcription and speaker voiceprint worker for WildString"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+license = "Apache-2.0"
+dependencies = [
+  "numpy>=1.26,<3",
+  "soundfile>=0.12",
+  "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+hf = [
+  "transformers>=5.6.0,<6.0.0",
+  "safetensors>=0.6.2",
+  "torch>=2.6",
+]
+voiceprint-onnx = [
+  "sherpa-onnx>=1.12",
+]
+voiceprint = [
+  "sherpa-onnx>=1.12",
+]
+voiceprint-ecapa = [
+  "speechbrain>=1.0",
+  "torchaudio>=2.6",
+  "torch>=2.6",
+]
+all = [
+  "transformers>=5.6.0,<6.0.0",
+  "safetensors>=0.6.2",
+  "torch>=2.6",
+  "sherpa-onnx>=1.12",
+]
+
+[project.scripts]
+wildstring-transcribe = "wildstring_transcribe.cli:main"
+mtd-worker = "wildstring_transcribe.cli:main"
+
+[dependency-groups]
+dev = [
+  "bandit>=1.8,<2",
+  "pre-commit>=4,<5",
+  "pre-commit-hooks>=5,<7",
+  "pytest>=8,<10",
+  "ruff>=0.16.8,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wildstring_transcribe"]
+
+[tool.uv]
+required-version = ">=0.13.1"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-exclude = [".cache", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "C4", "G"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["wildstring_transcribe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-config --strict-markers"
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"
+
+[tool.bandit]
+exclude_dirs = ["tests", ".cache", ".venv"]

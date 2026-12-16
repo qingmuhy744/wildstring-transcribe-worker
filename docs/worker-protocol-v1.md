@@ -1,0 +1,235 @@
+# WildString Transcription Worker Protocol v1
+
+`PROTOCOL_VERSION = 1`
+
+This document defines the HTTP pull contract between stateless compute nodes (`wildstring-transcribe worker`) and the WildString NAS server, as well as the model-agnostic transcript payload shared with cloud-ASR executors (such as Google Gemini Audio or Cloud Speech-to-Text).
+
+## 1. Architecture & Responsibility Boundary
+
+- **Worker (Compute Node: Linux/Windows CUDA, macOS Apple Silicon MPS, remote vLLM, or standalone NAS lightweight CPU container)**
+  - Stateless; holds no database, no LLM API keys, and no user credentials.
+  - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v1 payload**.
+  - Supports both full `transcribe` jobs (ASR + diarization + optional voiceprints) and lightweight `voiceprint_only` jobs (extracting cluster centroids and cue seeds over pre-transcribed `input_segments`, e.g. in a dedicated NAS worker container after cloud ASR).
+  - Pulls queued jobs matching its advertised `capabilities`, downloads audio (direct RSS source with `audio_sha256` / duration DAI check first, compact/original NAS audio fallback), normalizes to 16 kHz mono WAV, runs the selected pipeline, and submits standardized results with idempotent retries.
+- **WildString Server (NAS)**
+  - Owns worker authentication (`transcription_workers` table storing SHA-256 hashes of per-node bearer tokens), user library isolation, job lease scheduling, and SSE notifications (`GET /api/v1/events`).
+  - All worker routes live under `/api/v1/podcasts/transcription-jobs/...` (`podcasts` is already exempt from `LibraryAccess` music-library middleware) and authenticate solely via a dedicated worker bearer dependency.
+  - Performs cross-episode voiceprint registry matching (`podcast_people`), Show Notes pinyin/homophone alignment (`pypinyin`), deterministic `glossary` replacement, optional cloud LLM minimal-edit guardrails (`agent_ai`), and persistence — identically whether transcripts come from a remote compute worker or a server-side cloud ASR provider.
+
+## 2. Authentication & Token Isolation
+
+Every worker request to WildString MUST include:
+
+```http
+Authorization: Bearer <worker_token>
+X-WildString-Worker-Protocol: 1
+```
+
+- Worker tokens are scoped solely to transcription job lifecycle endpoints and job-scoped audio fallback downloads (`GET /api/v1/podcasts/transcription-jobs/{job_id}/audio`).
+- Worker tokens are **never** sent to `source_audio_url` (public RSS/podcast CDNs) or across cross-origin HTTP redirects.
+- Workers reject non-`http(s)` audio URLs and cap streaming downloads at `1 GiB` (`MAX_AUDIO_BYTES`, matching WildString's podcast audio limit).
+- HTTP `401` / `403` terminates the worker rather than spinning on retries.
+
+## 3. Endpoints
+
+### 3.1 Claim a Job
+
+`POST /api/v1/podcasts/transcription-jobs/claim`
+
+Request:
+```json
+{
+  "worker_name": "company-pc",
+  "protocol_version": 1,
+  "capabilities": {
+    "job_types": ["transcribe", "voiceprint_only"],
+    "engines": ["moss-hf"],
+    "engine": "moss-hf",
+    "backend": "moss-hf",
+    "device": "cuda:0",
+    "dtype": "bfloat16",
+    "chunk_target_sec": 540.0,
+    "voiceprint": true,
+    "voiceprint_backend": "campplus-onnx",
+    "voiceprint_backends": ["campplus-onnx"],
+    "voiceprint_model": "campplus-zh-cn-192",
+    "audio_codecs": ["opus", "ogg", "mp3", "m4a", "aac", "flac", "wav"],
+    "prefer_compact_nas_audio": true
+  }
+}
+```
+
+A standalone lightweight NAS voiceprint container advertises `"job_types": ["voiceprint_only"]`, `"engines": []`, and `"voiceprint_backends": ["campplus-onnx"]`, so the server never dispatches heavy ASR jobs to it.
+
+Responses:
+- `204 No Content` (or `200` with `{"job": null}`): queue is empty.
+- `200 OK`:
+```json
+{
+  "job_id": "job_01J...",
+  "episode_id": "ep_01J...",
+  "job_type": "transcribe",
+  "extract_voiceprints": true,
+  "audio_fetch_mode": "source_first",
+  "source_audio_url": "https://cdn.example.com/episodes/407.mp3",
+  "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job_01J.../audio?compact=1",
+  "audio_sha256": "a3c9...optional_canonical_original_file_sha256...",
+  "audio_duration_sec": 6002.9,
+  "language": "zh",
+  "hotwords": ["徐涛", "吴承瀚", "雅娴", "光遗传学"],
+  "chunk_target_sec": null,
+  "lease_sec": 600,
+  "prompt": null,
+  "extra_options": {},
+  "input_segments": []
+}
+```
+
+Dual-source audio & DAI integrity rules:
+- `audio_fetch_mode`: `"source_first"` (default) or `"nas_only"`.
+- `audio_sha256` (single optional field): always refers to the **canonical original episode audio file** archived on NAS (omitted when NAS has not archived the episode locally).
+- In `"source_first"`, the worker downloads directly from `source_audio_url` (RSS `<enclosure>` URL validated by WildString `validate_remote_url`), consuming **zero NAS upload bandwidth**:
+  - If `audio_sha256` is present and the downloaded file's SHA-256 does not match (e.g. dynamic ad insertion / DAI or CDN re-upload), the worker discards it and **automatically falls back to `nas_audio_url`** so transcript timestamps stay 100% aligned with the archived episode played by WildString clients.
+  - If `audio_sha256` is absent but `audio_duration_sec` and `nas_audio_url` are provided, a duration drift beyond `max(5s, 5%)` also triggers automatic NAS fallback.
+- In `"nas_only"` (or when `source_audio_url` is `null`), the worker downloads directly from `nas_audio_url`. When `X-Wildstring-Audio-Mode: compact` (16 kHz Opus transcode of the canonical file), raw file `audio_sha256` checking is skipped; when `X-Wildstring-Audio-Mode: original`, `audio_sha256` is verified if provided.
+- For `job_type: "voiceprint_only"`, `input_segments` carries pre-transcribed diarized segments (`[{start, end, speaker, text, chunk?, cluster_id?}]`) and the worker returns only voiceprint `cluster_embeddings` and `cue_seeds` over those segments.
+
+### 3.2 Job-Scoped Compact Audio Fallback
+
+`GET /api/v1/podcasts/transcription-jobs/{job_id}/audio?compact=1`
+
+- Authenticated by the worker bearer token and verified against an active, non-expired lease for `job_id`.
+- `compact=1` (default when worker advertises `prefer_compact_nas_audio: true`): NAS transcodes to **16 kHz mono 24–32 kbps Ogg/Opus** (`Content-Type: audio/ogg`, ~22 MB per 100-minute episode, saving 75%–85% NAS upload bandwidth with negligible impact on 16 kHz ASR and ECAPA voiceprints).
+- If `compact=0`, the source is already low-bitrate (`<= 48 kbps`), or `ffmpeg` is unavailable, the server streams the original audio file untouched.
+- Server sets response header `X-Wildstring-Audio-Mode: compact | original` so the worker can report accurate `metrics.audio_source` (`nas_compact` vs `nas_original`).
+- Reading a cached NAS file holds a `podcast_resource_leases` lease until transfer completes so cleanup cannot delete it mid-stream. If the episode is not cached locally, NAS may proxy via its configured outbound network policy and transcode on the fly using chunked transfer encoding (no `Content-Length` required).
+
+### 3.3 Progress & Lease Renewal Heartbeat
+
+`POST /api/v1/podcasts/transcription-jobs/{job_id}/progress`
+
+Request:
+```json
+{
+  "worker_name": "company-pc",
+  "stage": "transcribing",
+  "chunk": 3,
+  "total_chunks": 11,
+  "elapsed_sec": 124.5
+}
+```
+
+`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`.
+
+Responses:
+- `200 OK`: `{"ok": true, "cancelled": false, "lease_expires_at": "2026-12-16T08:10:00Z"}`
+- `200 OK` with `{"cancelled": true}` **or** `409 Conflict` (`job_cancelled` / `job_lease_lost`): the worker immediately aborts remaining chunks, releases GPU/MPS memory, and does **not** call `/complete` or `/fail`.
+
+### 3.4 Complete Job
+
+`POST /api/v1/podcasts/transcription-jobs/{job_id}/complete`
+
+Headers include `Idempotency-Key: {job_id}:complete:{worker_name}`. Workers retry transient network errors and HTTP `429`/`5xx` with exponential backoff; HTTP `409` indicates the lease was revoked/cancelled and aborts without calling `/fail`.
+
+`cluster_embeddings` (`{}`) and `cue_seeds` (`[]`) are **optional** and may be empty when `extract_voiceprints` is `false` or when transcripts come from a cloud ASR provider without speaker embeddings. For `job_type: "voiceprint_only"`, `transcription_model` is `null`.
+
+Request:
+```json
+{
+  "protocol_version": 1,
+  "job_type": "transcribe",
+  "worker_name": "company-pc",
+  "transcription_model": "OpenMOSS-Team/MOSS-Transcribe-Diarize",
+  "embedding_model": "campplus-zh-cn-192",
+  "segments": [
+    {
+      "start": 5.36,
+      "end": 20.85,
+      "speaker": "S03",
+      "text": "嗨大家好，我是徐涛。...",
+      "chunk": 0,
+      "cluster_id": "0:S03",
+      "confidence": 0.96
+    }
+  ],
+  "cluster_embeddings": {
+    "0:S03": {
+      "cluster_id": "0:S03",
+      "chunk": 0,
+      "speaker": "S03",
+      "n": 6,
+      "duration": 60.0,
+      "embedding": [-0.009965, 0.037309],
+      "embedding_model": "campplus-zh-cn-192"
+    }
+  },
+  "cue_seeds": [
+    {
+      "name": "徐涛",
+      "kind": "self",
+      "start": 5.36,
+      "end": 20.85,
+      "chunk": 0,
+      "speaker": "S03",
+      "cluster_id": "0:S03",
+      "text": "嗨大家好，我是徐涛。...",
+      "embedding": [-0.009965, 0.037309],
+      "embedding_model": "campplus-zh-cn-192"
+    }
+  ],
+  "metrics": {
+    "audio_duration_sec": 6002.879,
+    "total_chunks": 11,
+    "elapsed_sec": 464.0,
+    "realtime_factor": 12.94,
+    "backend": "moss-hf",
+    "device": "cuda:0",
+    "dtype": "bfloat16",
+    "transcription_model": "OpenMOSS-Team/MOSS-Transcribe-Diarize",
+    "embedding_model": "campplus-zh-cn-192",
+    "embedding_dim": 192,
+    "audio_source": "rss_direct",
+    "downloaded_bytes": 96421888,
+    "audio_sha256": "a3c9...sha256_when_original_else_null...",
+    "peak_vram_mib": 4890,
+    "chunk_metrics": []
+  }
+}
+```
+
+### 3.5 Fail Job
+
+`POST /api/v1/podcasts/transcription-jobs/{job_id}/fail`
+
+Headers include `Idempotency-Key: {job_id}:fail:{worker_name}`.
+
+Request:
+```json
+{
+  "worker_name": "company-pc",
+  "error_code": "audio_download_failed",
+  "error": "Unable to download audio for job ...",
+  "retryable": true
+}
+```
+
+Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `inference_oom`, `worker_internal_error`.
+
+## 4. WildString Local `segments.json` Compatibility
+
+For offline playback (`wildstring-transcribe local`), `<out_dir>/segments.json` strictly conforms to the schema read by WildString Web (`podcast-transcript.tsx`) and Android (`PodcastTranscript.kt`):
+
+```json
+[
+  {
+    "start": 5.36,
+    "end": 20.85,
+    "speaker": "徐涛",
+    "text": "嗨大家好，我是徐涛。..."
+  }
+]
+```
+
+Invariants enforced by `validate_player_segments`:
+- Non-empty JSON array sorted ascending by `start`.
+- Every element has finite `start >= 0`, `end > start`, string `speaker`, and non-empty trimmed `text`.

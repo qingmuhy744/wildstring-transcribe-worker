@@ -1,0 +1,46 @@
+name: Bug 报告
+description: 反馈转写异常、声纹提取问题、Worker 队列拉取或跨平台兼容故障
+title: "[Bug]: "
+labels: ["bug", "triage:needed"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题所属模块
+      options:
+        - CLI (local 模式)
+        - Pull Worker (worker 模式 / 租约 / 下载回退)
+        - Chunking / Merge (静音切分与接缝去重)
+        - ASR Backend (MOSS HF / vLLM)
+        - Voiceprint (ECAPA / Cue 播种)
+        - 文档 / 协议
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 运行平台与硬件环境
+      placeholder: 例如：Ubuntu 24.04 + RTX 5060、macOS M1 Pro (MPS) 或 Windows 11 CUDA
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 现象描述与复现步骤
+      placeholder: |
+        1. 执行的命令与参数
+        2. 实际发生了什么（含报错信息或 HTTP 状态码）
+        3. 预期行为是什么
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或诊断信息
+      description: "`wildstring-transcribe check` 输出或报错堆栈（注意脱敏 Worker Token 与内网地址）"
+      render: shell
+    validations:
+      required: false

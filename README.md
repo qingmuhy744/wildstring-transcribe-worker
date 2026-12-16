@@ -1,0 +1,130 @@
+# WildString Transcribe Worker
+
+Cross-platform, stateless podcast transcription and speaker voiceprint worker for [WildString](https://github.com/qingmuhy744/wildstring).
+
+- **Local CLI (`local`)**: One-command pipeline (`ffmpeg` 16 kHz normalization -> pluggable ASR/diarization engine -> speaker embedding & cue seeds -> WildString-compatible `segments.json` + `result.json`, plus optional `.srt` / `.txt`).
+- **Pull Worker (`worker`)**: Stateless HTTP pull client (`--once` or daemon loop) with direct CDN audio fetch, same-origin NAS fallback, periodic lease heartbeats, and automatic VRAM unload when idle.
+- **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v1](docs/worker-protocol-v1.md) submission contract.
+- **Cross-Platform Pure Python + Lightweight NAS Container**: No `.sh` scripts; supports Linux/Windows CUDA (`bfloat16`, 540s chunks), macOS Apple Silicon MPS (`float16`, 270s chunks), remote `vllm` servers, and a standalone lightweight CPU Docker image (`Dockerfile`) for `voiceprint_only` jobs on NAS (~260 MB RAM, zero PyTorch).
+
+## Prerequisites
+
+- Python `>=3.10,<3.14`
+- `ffmpeg` and `ffprobe` on `PATH`
+- [`uv`](https://docs.astral.sh/uv/) (recommended)
+
+## Installation
+
+### 1. Linux / Windows (NVIDIA CUDA)
+
+Install core dependencies + ML extras (PyTorch CUDA wheels matching your driver, e.g. `cu128`/`cu130` for RTX 50-series):
+
+```bash
+uv sync --extra all
+```
+
+### 2. macOS (Apple Silicon M1/M2/M3/M4 MPS)
+
+```bash
+uv sync --extra all
+```
+
+Runtime automatically selects `mps`, `float16`, `270s` chunks, and lightweight ONNX CPU (`campplus-onnx`, 27 MB model, ~260 MB RSS), keeping unified memory under ~3.5 GB.
+
+### 3. Lightweight Voiceprint-Only / Remote vLLM Mode (Zero PyTorch)
+
+```bash
+uv sync --extra voiceprint-onnx
+```
+
+- Remote vLLM transcription + local CAM++ voiceprints: `--engine moss-vllm --vllm-base-url http://<host>:8000/v1`
+- Standalone NAS voiceprint-only worker (or via [Dockerfile](Dockerfile)):
+
+```bash
+docker build -t wildstring-transcribe-worker:voiceprint .
+docker run -d --name wildstring-vp-worker \
+  -e WILDSTRING_SERVER_URL="http://wildstring:8000" \
+  -e WILDSTRING_WORKER_TOKEN="<worker_token>" \
+  -v wildstring-vp-models:/data/models \
+  wildstring-transcribe-worker:voiceprint
+```
+
+## Reusing Local Model Weights
+
+By default, `wildstring-transcribe` checks:
+1. CLI flags `--model` / `--voiceprint-model`
+2. Environment variables `WILDSTRING_TRANSCRIBE_MODEL` / `WILDSTRING_CAMPPLUS_MODEL` / `WILDSTRING_WESPEAKER_MODEL` / `WILDSTRING_ECAPA_MODEL`
+3. Cache directory `$WILDSTRING_TRANSCRIBE_CACHE_DIR` (defaults to `~/.cache/wildstring-transcribe/`):
+   - `~/.cache/wildstring-transcribe/moss-transcribe-diarize`
+   - `~/.cache/wildstring-transcribe/voiceprint/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` (auto-downloaded on first run if absent)
+   - `~/.cache/wildstring-transcribe/spkrec-ecapa-voxceleb` (optional `ecapa-speechbrain` backend)
+4. Hugging Face Hub defaults when local cache is absent.
+
+## Usage
+
+### Environment Diagnostics
+
+```bash
+uv run wildstring-transcribe check
+```
+
+### Local Single-File Transcription
+
+Generates `segments.json` (ready to load in WildString Web/Android) and `result.json` (full segments, 192-d cluster centroids, cue seeds, chunk plan, metrics), with optional `--formats json,srt,txt`:
+
+```bash
+uv run wildstring-transcribe local podcast.mp3 \
+  --out-dir ./out/ep407 \
+  --formats json,srt,txt \
+  --hotwords "徐涛,吴承瀚,雅娴,光遗传学"
+```
+
+Using a remote vLLM endpoint (`--engine moss-vllm` or legacy `--backend vllm`):
+
+```bash
+uv run wildstring-transcribe local podcast.mp3 \
+  --engine moss-vllm \
+  --vllm-base-url http://127.0.0.1:8000/v1 \
+  --out-dir ./out/ep407
+```
+
+### WildString Pull Worker
+
+Run once to drain a single queued job and exit:
+
+```bash
+uv run wildstring-transcribe worker \
+  --server https://nas.example.com \
+  --token "<worker_token>" \
+  --once
+```
+
+Run as a background daemon (or via environment variables `WILDSTRING_SERVER_URL` and `WILDSTRING_WORKER_TOKEN`):
+
+```bash
+export WILDSTRING_SERVER_URL="https://nas.example.com"
+export WILDSTRING_WORKER_TOKEN="<worker_token>"
+uv run wildstring-transcribe worker --poll-interval 30 --idle-unload-sec 120
+```
+
+See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract.
+
+## Development
+
+```bash
+make setup
+make check
+make test
+```
+
+Or with `uv` directly:
+
+```bash
+uv sync
+uv run ruff check src tests scripts
+uv run pytest -v
+```
+
+## License
+
+[Apache-2.0](LICENSE)

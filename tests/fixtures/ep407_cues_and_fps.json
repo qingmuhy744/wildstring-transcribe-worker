@@ -1,0 +1,182 @@
+{
+  "ep407_segments": [
+    {
+      "start": 0.31,
+      "end": 2.25,
+      "speaker": "S01",
+      "text": "用声音碰撞世界",
+      "chunk": 0,
+      "cluster_id": "0:S01"
+    },
+    {
+      "start": 5.36,
+      "end": 20.85,
+      "speaker": "S03",
+      "text": "嗨大家好，我是徐涛。十年前的十月，声东击西这档播客节目上线了。",
+      "chunk": 0,
+      "cluster_id": "0:S03"
+    },
+    {
+      "start": 91.76,
+      "end": 133.44,
+      "speaker": "S03",
+      "text": "嗨大家好，欢迎收听声东击西，我们一起用对话来理解这个世界的结构性变动。我是徐涛。",
+      "chunk": 0,
+      "cluster_id": "0:S03"
+    },
+    {
+      "start": 159.53,
+      "end": 196.81,
+      "speaker": "S03",
+      "text": "所以我今天先请来了一个外援，这位外援呢是我们WHAT'S NEXT科技早知道的HOST，也是制作人雅贤。雅贤你要不要打个招呼。",
+      "chunk": 0,
+      "cluster_id": "0:S03"
+    },
+    {
+      "start": 197.29,
+      "end": 208.99,
+      "speaker": "S04",
+      "text": "哈喽大家好，对，然后我是科早的主播雅贤，然后这也是我们科早跟声东击西的又一次串台节目啊。",
+      "chunk": 0,
+      "cluster_id": "0:S04"
+    },
+    {
+      "start": 223.12,
+      "end": 227.01,
+      "speaker": "S03",
+      "text": "那今天我们邀请到的嘉宾是吴承汉，他也是非常厉害了。",
+      "chunk": 0,
+      "cluster_id": "0:S03"
+    },
+    {
+      "start": 251.53,
+      "end": 263.05,
+      "speaker": "S05",
+      "text": "嗯，大家好，我叫吴承汉。那今天很高兴可以在这边跟大家分享一些关于今年诺贝尔奖得主的一些研究。",
+      "chunk": 0,
+      "cluster_id": "0:S05"
+    },
+    {
+      "start": 303.54,
+      "end": 323.32,
+      "speaker": "S05",
+      "text": "但是我是一个神经外科医生里面的异类。我是神经外科医生，我也是用大鼠模型。",
+      "chunk": 1,
+      "cluster_id": "1:S01"
+    },
+    {
+      "start": 449.61,
+      "end": 451.39,
+      "speaker": "S01",
+      "text": "我是二二年的时候。",
+      "chunk": 9,
+      "cluster_id": "9:S01"
+    },
+    {
+      "start": 182.92,
+      "end": 208.38,
+      "speaker": "S01",
+      "text": "我是确实会担心的一点。",
+      "chunk": 7,
+      "cluster_id": "7:S01"
+    },
+    {
+      "start": 248.21,
+      "end": 292.33,
+      "speaker": "S03",
+      "text": "反正我是觉得看了这本书以后，收获很大。",
+      "chunk": 10,
+      "cluster_id": "10:S03"
+    }
+  ],
+  "ep406_segments": [
+    {
+      "start": 11.57,
+      "end": 12.98,
+      "speaker": "S03",
+      "text": "我是张晶，我在",
+      "chunk": 0,
+      "cluster_id": "0:S03"
+    },
+    {
+      "start": 12.99,
+      "end": 14.61,
+      "speaker": "S04",
+      "text": "我是徐涛，我在旧金山",
+      "chunk": 0,
+      "cluster_id": "0:S04"
+    },
+    {
+      "start": 29.58,
+      "end": 30.19,
+      "speaker": "S09",
+      "text": "我是董成宇",
+      "chunk": 0,
+      "cluster_id": "0:S09"
+    },
+    {
+      "start": 30.2,
+      "end": 32.29,
+      "speaker": "S10",
+      "text": "哈喽，我是张一帆，或者是易康诺",
+      "chunk": 0,
+      "cluster_id": "0:S10"
+    },
+    {
+      "start": 32.3,
+      "end": 33.33,
+      "speaker": "S11",
+      "text": "大家好，我是王博",
+      "chunk": 0,
+      "cluster_id": "0:S11"
+    },
+    {
+      "start": 33.34,
+      "end": 34.25,
+      "speaker": "S12",
+      "text": "我是易十八",
+      "chunk": 0,
+      "cluster_id": "0:S12"
+    },
+    {
+      "start": 79.48,
+      "end": 83.39,
+      "speaker": "S07",
+      "text": "最初呢，我是想要在十周年的节目中展现过去十年",
+      "chunk": 0,
+      "cluster_id": "0:S07"
+    },
+    {
+      "start": 164.92,
+      "end": 166.96,
+      "speaker": "S01",
+      "text": "当时我是打车路过这条街",
+      "chunk": 1,
+      "cluster_id": "1:S01"
+    },
+    {
+      "start": 200.0,
+      "end": 202.0,
+      "speaker": "S01",
+      "text": "我是感觉",
+      "chunk": 1,
+      "cluster_id": "1:S01"
+    },
+    {
+      "start": 72.58,
+      "end": 74.02,
+      "speaker": "S02",
+      "text": "是因为就是我是常州人",
+      "chunk": 2,
+      "cluster_id": "2:S02"
+    },
+    {
+      "start": 480.17,
+      "end": 481.73,
+      "speaker": "S04",
+      "text": "我叫范鼓楼地区嘛",
+      "chunk": 3,
+      "cluster_id": "3:S04"
+    }
+  ]
+}
