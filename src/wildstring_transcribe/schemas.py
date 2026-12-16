@@ -240,6 +240,10 @@ class JobCancelledError(RuntimeError):
     """Raised when the server cancels a job or revokes its active lease."""
 
 
+class AudioTruncatedError(RuntimeError):
+    """Raised when normalized audio duration is severely shorter than expected."""
+
+
 @dataclass(slots=True)
 class PipelineMetrics:
     """Summary metrics for a transcription or voiceprint job."""

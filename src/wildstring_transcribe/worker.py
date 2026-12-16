@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import mimetypes
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -26,7 +28,12 @@ from wildstring_transcribe.pipeline import (
     run_voiceprint_pipeline,
 )
 from wildstring_transcribe.runtime import WorkerRuntime
-from wildstring_transcribe.schemas import ClaimedJob, CompletePayload, JobCancelledError
+from wildstring_transcribe.schemas import (
+    AudioTruncatedError,
+    ClaimedJob,
+    CompletePayload,
+    JobCancelledError,
+)
 from wildstring_transcribe.voiceprint import VoiceprintBackend
 
 LOGGER = logging.getLogger(__name__)
@@ -72,6 +79,8 @@ class WorkerJobError(RuntimeError):
 def _classify_job_error(exc: Exception) -> tuple[str, bool]:
     if isinstance(exc, WorkerJobError):
         return exc.error_code, exc.retryable
+    if isinstance(exc, AudioTruncatedError):
+        return "audio_decode_failed", True
     if isinstance(exc, subprocess.CalledProcessError):
         return "audio_decode_failed", False
     msg = str(exc).lower()
@@ -135,6 +144,52 @@ def _validate_http_url(url: str) -> str:
     return url
 
 
+def _is_non_public_ip(raw_ip: str) -> bool:
+    ip = ipaddress.ip_address(raw_ip)
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_public_http_url(url: str, *, resolve_dns: bool = False) -> str:
+    """Validate that a public RSS CDN URL does not target private/loopback/internal hosts."""
+    _validate_http_url(url)
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").rstrip(".").lower()
+    if (
+        not host
+        or host == "localhost"
+        or host.endswith(".local")
+        or host.endswith(".internal")
+        or host.endswith(".localhost")
+    ):
+        raise RuntimeError(f"Refusing non-public CDN host: {host!r}")
+    try:
+        if _is_non_public_ip(host):
+            raise RuntimeError(f"Refusing non-public CDN IP: {host!r}")
+        return url
+    except ValueError:
+        pass
+    if resolve_dns:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise RuntimeError(f"DNS resolution failed for CDN host {host!r}: {exc}") from exc
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_non_public_ip(str(sockaddr[0])):
+                raise RuntimeError(
+                    f"Refusing CDN host {host!r} resolving to non-public IP {sockaddr[0]!r}"
+                )
+    return url
+
+
 def _guess_extension(url: str, content_type: str | None) -> str:
     if content_type:
         ct = content_type.split(";", 1)[0].strip().lower()
@@ -165,6 +220,7 @@ class WildStringWorkerClient:
         retry_max_attempts: int = 3,
         retry_sleep_fn: Callable[[float], None] | None = None,
         duration_probe: Callable[[Path], float] | None = None,
+        resolve_public_dns: bool | None = None,
         client: Any = None,
         cdn_client: Any = None,
     ):
@@ -180,6 +236,11 @@ class WildStringWorkerClient:
         self.retry_max_attempts = max(1, int(retry_max_attempts))
         self._retry_sleep = retry_sleep_fn if retry_sleep_fn is not None else time.sleep
         self._duration_probe = duration_probe
+        self._resolve_public_dns = (
+            (client is None and cdn_client is None)
+            if resolve_public_dns is None
+            else bool(resolve_public_dns)
+        )
 
         self._owns_nas_client = client is None
         self._nas_client = (
@@ -194,7 +255,7 @@ class WildStringWorkerClient:
             else (
                 client
                 if client is not None
-                else httpx.Client(timeout=self.download_timeout, follow_redirects=True)
+                else httpx.Client(timeout=self.download_timeout, follow_redirects=False)
             )
         )
 
@@ -310,13 +371,16 @@ class WildStringWorkerClient:
 
         if job.audio_fetch_mode != "nas_only" and job.source_audio_url:
             try:
-                _validate_http_url(job.source_audio_url)
+                _validate_public_http_url(
+                    job.source_audio_url, resolve_dns=self._resolve_public_dns
+                )
                 path, nbytes, sha256_hex, _ = self._download_stream(
                     url=job.source_audio_url,
                     dest_dir=dest_dir,
                     client=self._cdn_client,
                     headers={"User-Agent": "wildstring-transcribe-worker/0.1"},
                     stem="source_audio",
+                    validate_public_redirects=True,
                 )
                 if job.audio_sha256 and sha256_hex != job.audio_sha256:
                     path.unlink(missing_ok=True)
@@ -457,20 +521,34 @@ class WildStringWorkerClient:
         client: Any,
         headers: dict[str, str],
         stem: str,
+        validate_public_redirects: bool = False,
     ) -> tuple[Path, int, str, str]:
-        with client.stream(
-            "GET",
-            url,
-            headers=headers,
-            timeout=self.download_timeout,
-        ) as resp:
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Download from {url} failed with HTTP {resp.status_code}")
-            final_url = str(resp.url or url)
-            path, nbytes, sha256_hex = self._write_response_to_file(
-                resp, final_url, dest_dir, stem=stem
-            )
-            return path, nbytes, sha256_hex, final_url
+        current_url = url
+        for _ in range(6):
+            if validate_public_redirects:
+                _validate_public_http_url(current_url, resolve_dns=self._resolve_public_dns)
+            else:
+                _validate_http_url(current_url)
+            with client.stream(
+                "GET",
+                current_url,
+                headers=headers,
+                timeout=self.download_timeout,
+                follow_redirects=False,
+            ) as resp:
+                if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
+                    current_url = urllib.parse.urljoin(current_url, resp.headers["Location"])
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"Download from {current_url} failed with HTTP {resp.status_code}"
+                    )
+                final_url = str(resp.url or current_url)
+                path, nbytes, sha256_hex = self._write_response_to_file(
+                    resp, final_url, dest_dir, stem=stem
+                )
+                return path, nbytes, sha256_hex, final_url
+        raise RuntimeError(f"Too many redirects while downloading {url}")
 
     def _write_response_to_file(
         self,
@@ -675,6 +753,7 @@ class _LeaseHeartbeat:
                 self._stop.set()
                 return
             except WorkerAuthError:
+                self._cancel_event.set()
                 self._stop.set()
                 return
 
@@ -770,6 +849,7 @@ def process_claimed_job(
                 audio_source=download.audio_source,
                 downloaded_bytes=download.downloaded_bytes,
                 audio_sha256=reported_sha256,
+                expected_duration_sec=job.audio_duration_sec,
             )
         else:
             if transcriber is None:
@@ -796,6 +876,7 @@ def process_claimed_job(
                 audio_source=download.audio_source,
                 downloaded_bytes=download.downloaded_bytes,
                 audio_sha256=reported_sha256,
+                expected_duration_sec=job.audio_duration_sec,
                 language=job.language,
                 extra_options=job.extra_options,
             )
@@ -885,9 +966,34 @@ def run_worker_loop(
             voiceprint_extractor.unload()
         models_active = False
 
+    consecutive_claim_errors = 0
     try:
         while not stop.is_set():
-            job = client.claim_job(capabilities)
+            try:
+                job = client.claim_job(capabilities)
+                consecutive_claim_errors = 0
+            except WorkerAuthError:
+                raise
+            except Exception as exc:
+                consecutive_claim_errors += 1
+                LOGGER.warning(
+                    "Transient claim error (attempt %d): %s",
+                    consecutive_claim_errors,
+                    exc,
+                )
+                if config.once:
+                    raise
+                backoff = min(
+                    60.0,
+                    max(1.0, config.poll_interval_sec)
+                    * (2 ** min(consecutive_claim_errors - 1, 3)),
+                )
+                if sleep_fn is not None:
+                    sleep_fn(backoff)
+                else:
+                    stop.wait(timeout=backoff)
+                continue
+
             if job is not None:
                 models_active = True
                 try:
@@ -911,7 +1017,7 @@ def run_worker_loop(
                     break
                 continue
 
-            if config.once:
+            if config.once or stop.is_set():
                 break
 
             if models_active and (time.monotonic() - last_active) >= config.idle_unload_sec:

@@ -71,6 +71,8 @@ def normalize_to_wav16k(
         "-y",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-i",
         str(source_path),
         "-vn",

@@ -628,3 +628,117 @@ def test_complete_retries_on_429_and_503_with_idempotency_key() -> None:
     )
     with pytest.raises(JobCancelledError):
         client_409.complete_job("job-r1", payload)
+
+
+def test_worker_daemon_survives_transient_claim_errors() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+    stop_event = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.url.path.endswith("/claim"):
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ConnectError("NAS restarting")
+            if attempts == 2:
+                return httpx.Response(502, text="Bad Gateway")
+            stop_event.set()
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc",
+        once=False,
+        poll_interval_sec=2.0,
+    )
+    client = WildStringWorkerClient(
+        cfg.server_url,
+        cfg.token,
+        cfg.worker_name,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _StubTranscriber(),
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+        stop_event=stop_event,
+        sleep_fn=lambda s: sleeps.append(s),
+    )
+    assert rc == 0
+    assert attempts == 3
+    assert sleeps == [2.0, 4.0]
+
+
+def test_worker_rejects_truncated_audio_and_blocks_ssrf_redirects(tmp_path: Path) -> None:
+    short_wav = _wav_bytes(1.5)
+    fail_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "cdn.example.com" and request.url.path == "/redirect-ssrf":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest"})
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(
+                200,
+                json={
+                    "job_id": "job-trunc",
+                    "episode_id": "ep-trunc",
+                    "audio_fetch_mode": "nas_only",
+                    "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-trunc/audio?compact=1",
+                    "audio_duration_sec": 120.0,
+                },
+            )
+        if request.url.path.endswith("/audio"):
+            return httpx.Response(
+                200,
+                content=short_wav,
+                headers={"Content-Type": "audio/ogg", "X-Wildstring-Audio-Mode": "compact"},
+            )
+        if request.url.path.endswith("/progress"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/fail"):
+            fail_bodies.append(json.loads(request.read().decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = WildStringWorkerClient("https://nas.example.com", "tok", "pc", client=http_client)
+
+    # SSRF redirect to link-local metadata IP must be blocked
+    ssrf_job = ClaimedJob(
+        job_id="job-ssrf",
+        episode_id="ep-ssrf",
+        source_audio_url="https://cdn.example.com/redirect-ssrf",
+        nas_audio_url=None,
+    )
+    with pytest.raises(WorkerJobError) as exc_info:
+        client.download_audio_with_metadata(ssrf_job, tmp_path)
+    assert exc_info.value.error_code == "audio_download_failed"
+
+    # Direct loopback IP must be blocked
+    loopback_job = ClaimedJob(
+        job_id="job-lb",
+        episode_id="ep-lb",
+        source_audio_url="http://127.0.0.1:8080/internal.mp3",
+        nas_audio_url=None,
+    )
+    with pytest.raises(WorkerJobError):
+        client.download_audio_with_metadata(loopback_job, tmp_path)
+
+    # Truncated audio (1.5s vs expected 120s) fails with audio_decode_failed
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com", token="tok", worker_name="pc", once=True
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _StubTranscriber(),
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+    )
+    assert rc == 0
+    assert len(fail_bodies) == 1
+    assert fail_bodies[0]["error_code"] == "audio_decode_failed"
+    assert fail_bodies[0]["retryable"] is True
