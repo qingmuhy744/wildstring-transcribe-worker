@@ -99,10 +99,10 @@ Dual-source audio & DAI integrity rules:
 `GET /api/v1/podcasts/transcription-jobs/{job_id}/audio?compact=1`
 
 - Authenticated by the worker bearer token and verified against an active, non-expired lease for `job_id`.
-- `compact=1` (default when worker advertises `prefer_compact_nas_audio: true`): NAS transcodes to **16 kHz mono 24–32 kbps Ogg/Opus** (`Content-Type: audio/ogg`, ~22 MB per 100-minute episode, saving 75%–85% NAS upload bandwidth with negligible impact on 16 kHz ASR and ECAPA voiceprints).
-- If `compact=0`, the source is already low-bitrate (`<= 48 kbps`), or `ffmpeg` is unavailable, the server streams the original audio file untouched.
+- `compact=1` (default when worker advertises `prefer_compact_nas_audio: true`): when the episode is cached locally and `ffmpeg` has `libopus` support, NAS transcodes to **16 kHz mono 32 kbps Ogg/Opus** (`Content-Type: audio/ogg`, ~22 MB per 100-minute episode, saving 75%–85% NAS upload bandwidth).
+- If `compact=0`, `ffmpeg`/`libopus` is unavailable, or the episode is not cached locally, the server streams the original audio untouched (`X-Wildstring-Audio-Mode: original`).
 - Server sets response header `X-Wildstring-Audio-Mode: compact | original` so the worker can report accurate `metrics.audio_source` (`nas_compact` vs `nas_original`).
-- Reading a cached NAS file holds a `podcast_resource_leases` lease until transfer completes so cleanup cannot delete it mid-stream. If the episode is not cached locally, NAS may proxy via its configured outbound network policy and transcode on the fly using chunked transfer encoding (no `Content-Length` required).
+- Reading a cached NAS file holds a `podcast_resource_leases` lease until transfer completes so cleanup cannot delete it mid-stream. If the episode is not cached locally, NAS proxies via its configured outbound network policy (`X-Wildstring-Audio-Mode: original`).
 
 ### 3.3 Progress & Lease Renewal Heartbeat
 
@@ -213,7 +213,7 @@ Request:
 }
 ```
 
-Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `inference_oom`, `worker_internal_error`.
+Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
 
 ## 4. WildString Local `segments.json` Compatibility
 

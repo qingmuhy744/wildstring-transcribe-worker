@@ -21,6 +21,7 @@ from wildstring_transcribe.engines.base import (
 from wildstring_transcribe.engines.moss import build_prompt
 from wildstring_transcribe.runtime import WorkerRuntime, get_peak_vram_mib
 from wildstring_transcribe.schemas import (
+    AudioTruncatedError,
     ClusterEmbedding,
     CompletePayload,
     CueSeed,
@@ -61,6 +62,22 @@ def ensure_transcription_engine(
     )
 
 
+def _check_audio_not_truncated(
+    actual_duration_sec: float,
+    expected_duration_sec: float | None,
+) -> None:
+    if expected_duration_sec is None or expected_duration_sec < 20.0:
+        return
+    if (
+        actual_duration_sec < expected_duration_sec * 0.90
+        and (expected_duration_sec - actual_duration_sec) > 10.0
+    ):
+        raise AudioTruncatedError(
+            f"Normalized audio appears truncated ({actual_duration_sec:.1f}s vs expected "
+            f"{expected_duration_sec:.1f}s)"
+        )
+
+
 def run_transcription_pipeline(
     audio_path: Path,
     transcriber: TranscriptionEngine | ChunkTranscriber,
@@ -80,6 +97,7 @@ def run_transcription_pipeline(
     audio_source: str = "local",
     downloaded_bytes: int | None = None,
     audio_sha256: str | None = None,
+    expected_duration_sec: float | None = None,
     language: str | None = None,
     extra_options: dict[str, Any] | None = None,
 ) -> CompletePayload:
@@ -100,6 +118,7 @@ def run_transcription_pipeline(
             audio_path,
             run_dir / "audio_16k.wav",
         )
+        _check_audio_not_truncated(audio_duration_sec, expected_duration_sec)
         context = EngineContext(
             runtime=runtime,
             work_dir=run_dir,
@@ -221,6 +240,7 @@ def run_voiceprint_pipeline(
     audio_source: str = "local",
     downloaded_bytes: int | None = None,
     audio_sha256: str | None = None,
+    expected_duration_sec: float | None = None,
 ) -> CompletePayload:
     """Run voiceprint-only extraction over pre-transcribed diarized segments."""
     started = time.monotonic()
@@ -240,6 +260,7 @@ def run_voiceprint_pipeline(
             audio_path,
             run_dir / "audio_16k.wav",
         )
+        _check_audio_not_truncated(audio_duration_sec, expected_duration_sec)
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Voiceprint job cancelled before voiceprint extraction")
         _emit_progress(progress_callback, "voiceprint", 1, 1, time.monotonic() - started)
