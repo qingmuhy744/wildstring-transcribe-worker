@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import shutil
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +14,10 @@ import pytest
 import soundfile as sf
 
 from wildstring_transcribe import cli
+from wildstring_transcribe.engines.moss import (
+    _MossUpstreamDeprecationFilter,
+    _suppress_moss_upstream_warnings,
+)
 from wildstring_transcribe.parser import parse_transcript
 from wildstring_transcribe.transcribe import ChunkTranscriptionOutput
 
@@ -100,3 +106,166 @@ def test_cli_local_end_to_end(monkeypatch, tmp_path: Path, capsys) -> None:
     assert result_obj["protocol_version"] == 1
     assert result_obj["chunks"]["source"] == "sample.wav"
     assert result_obj["metrics"]["backend"] == "stub"
+
+
+def test_parse_dotenv_variants() -> None:
+    parsed = cli.parse_dotenv(
+        """
+        # leading comment
+        WILDSTRING_SERVER_URL=https://music.example.com # trailing comment
+        export WILDSTRING_WORKER_TOKEN='wstw_single_quote#kept'
+        WILDSTRING_WORKER_NAME="company-pc\\nline2"
+        INVALID LINE WITHOUT EQUALS
+        123BAD=nope
+        EMPTY_VAL=
+        """
+    )
+    assert parsed == {
+        "WILDSTRING_SERVER_URL": "https://music.example.com",
+        "WILDSTRING_WORKER_TOKEN": "wstw_single_quote#kept",
+        "WILDSTRING_WORKER_NAME": "company-pc\nline2",
+        "EMPTY_VAL": "",
+    }
+
+
+def test_load_env_file_precedence_and_fallback(monkeypatch, tmp_path: Path) -> None:
+    env_vars = (
+        "WILDSTRING_SERVER_URL",
+        "WILDSTRING_WORKER_TOKEN",
+        "WILDSTRING_WORKER_NAME",
+        "WILDSTRING_POLL_INTERVAL",
+        "WILDSTRING_IDLE_UNLOAD_SEC",
+        "WILDSTRING_LEASE_HEARTBEAT_SEC",
+        "WILDSTRING_DEVICE",
+        "WILDSTRING_DTYPE",
+        "WILDSTRING_CHUNK_SEC",
+        "WILDSTRING_LOG_LEVEL",
+        "WILDSTRING_NO_VOICEPRINT",
+    )
+    for key in env_vars:
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("WILDSTRING_WORKER_NAME", "from-shell")
+    local_env = tmp_path / ".env"
+    local_env.write_text(
+        "\n".join(
+            [
+                "WILDSTRING_SERVER_URL=https://env.example.com",
+                "WILDSTRING_WORKER_TOKEN=wstw_from_dotenv",
+                "WILDSTRING_WORKER_NAME=from-dotenv",
+                "WILDSTRING_POLL_INTERVAL=12",
+                "WILDSTRING_IDLE_UNLOAD_SEC=90",
+                "WILDSTRING_LEASE_HEARTBEAT_SEC=45",
+                "WILDSTRING_DEVICE=cpu",
+                "WILDSTRING_DTYPE=fp32",
+                "WILDSTRING_CHUNK_SEC=300",
+                "WILDSTRING_LOG_LEVEL=WARNING",
+                "WILDSTRING_NO_VOICEPRINT=true",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    loaded_path, applied = cli.load_env_file(cwd=tmp_path)
+    assert loaded_path == local_env
+    assert "WILDSTRING_WORKER_NAME" not in applied
+    assert applied["WILDSTRING_WORKER_TOKEN"] == "wstw_from_dotenv"
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["worker", "--poll-interval", "5"])
+    assert args.server == "https://env.example.com"
+    assert args.token == "wstw_from_dotenv"
+    assert args.worker_name == "from-shell"
+    assert args.poll_interval == 5.0
+    assert args.idle_unload_sec == 90.0
+    assert args.lease_heartbeat_sec == 45.0
+    assert args.device == "cpu"
+    assert args.dtype == "fp32"
+    assert args.chunk_sec == 300.0
+    assert args.log_level == "WARNING"
+    assert args.no_voiceprint is True
+
+    # Missing explicit --env-file raises SystemExit
+    with pytest.raises(SystemExit):
+        cli.load_env_file(tmp_path / "does-not-exist.env")
+
+    # --no-env-file skips loading
+    skipped_path, skipped_vals = cli.load_env_file(cwd=tmp_path, no_env_file=True)
+    assert skipped_path is None
+    assert skipped_vals == {}
+
+
+def test_load_env_file_config_dir_fallback(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("WILDSTRING_SERVER_URL", raising=False)
+    empty_cwd = tmp_path / "empty"
+    empty_cwd.mkdir()
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    worker_env = cfg_dir / "worker.env"
+    worker_env.write_text("WILDSTRING_SERVER_URL=https://cfg.example.com\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "default_config_dir", lambda: cfg_dir)
+
+    loaded_path, applied = cli.load_env_file(cwd=empty_cwd)
+    assert loaded_path == worker_env
+    assert applied == {"WILDSTRING_SERVER_URL": "https://cfg.example.com"}
+
+
+def test_configure_logging_quiets_httpx_at_info() -> None:
+    httpx_logger = logging.getLogger("httpx")
+    httpcore_logger = logging.getLogger("httpcore")
+    prev_httpx, prev_httpcore = httpx_logger.level, httpcore_logger.level
+    try:
+        httpx_logger.setLevel(logging.NOTSET)
+        httpcore_logger.setLevel(logging.NOTSET)
+        cli._configure_logging("INFO")
+        assert httpx_logger.level == logging.WARNING
+        assert httpcore_logger.level == logging.WARNING
+    finally:
+        httpx_logger.setLevel(prev_httpx)
+        httpcore_logger.setLevel(prev_httpcore)
+
+
+def test_moss_upstream_warning_and_log_filter() -> None:
+    flt = _MossUpstreamDeprecationFilter()
+    rec_drop_1 = logging.LogRecord(
+        "transformers",
+        logging.WARNING,
+        __file__,
+        1,
+        "`MossTranscribeDiarizeProcessor` defines `feature_extractor_class = 'AutoFeatureExtractor'`",
+        (),
+        None,
+    )
+    rec_drop_2 = logging.LogRecord(
+        "transformers",
+        logging.WARNING,
+        __file__,
+        1,
+        "`past_key_values`/`cache_params` are deprecated. Use `cache` instead.",
+        (),
+        None,
+    )
+    rec_keep = logging.LogRecord(
+        "transformers",
+        logging.WARNING,
+        __file__,
+        1,
+        "Some unrelated important transformers warning",
+        (),
+        None,
+    )
+    assert flt.filter(rec_drop_1) is False
+    assert flt.filter(rec_drop_2) is False
+    assert flt.filter(rec_keep) is True
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with _suppress_moss_upstream_warnings():
+            warnings.warn(
+                "Both `past_key_values` and `cache` are set for MossTranscribeDiarize",
+                FutureWarning,
+                stacklevel=2,
+            )
+            warnings.warn("Keep unrelated future warning", FutureWarning, stacklevel=2)
+    assert [str(item.message) for item in caught] == ["Keep unrelated future warning"]

@@ -31,6 +31,7 @@ from wildstring_transcribe.pipeline import run_transcription_pipeline
 from wildstring_transcribe.runtime import (
     WorkerRuntime,
     default_cache_dir,
+    default_config_dir,
     detect_ffmpeg,
     resolve_model_source,
     resolve_runtime,
@@ -48,6 +49,173 @@ from wildstring_transcribe.worker import (
     WorkerConfig,
     run_worker_loop,
 )
+
+LOGGER = logging.getLogger(__name__)
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOUBLE_QUOTE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    '"': '"',
+    "\\": "\\",
+}
+
+
+def _unescape_double_quoted(raw: str) -> str:
+    out: list[str] = []
+    i = 0
+    length = len(raw)
+    while i < length:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < length and raw[i + 1] in _DOUBLE_QUOTE_ESCAPES:
+            out.append(_DOUBLE_QUOTE_ESCAPES[raw[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines from a .env file without external dependencies."""
+    parsed: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_RE.match(key):
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = _unescape_double_quoted(val[1:-1])
+        elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+            val = val[1:-1]
+        else:
+            comment_match = re.search(r"\s+#", val)
+            if comment_match is not None:
+                val = val[: comment_match.start()].rstrip()
+        parsed[key] = val
+    return parsed
+
+
+def _extract_env_file_flags(argv: Sequence[str]) -> tuple[Path | None, bool]:
+    """Pre-scan CLI argv for --env-file / --no-env-file before parser defaults bind os.environ."""
+    env_file: Path | None = None
+    no_env_file = False
+    i = 0
+    total = len(argv)
+    while i < total:
+        token = argv[i]
+        if token == "--":
+            break
+        if token == "--no-env-file":
+            no_env_file = True
+        elif token == "--env-file":
+            if i + 1 < total:
+                env_file = Path(argv[i + 1])
+                i += 1
+        elif token.startswith("--env-file="):
+            env_file = Path(token.split("=", 1)[1])
+        i += 1
+    return env_file, no_env_file
+
+
+def load_env_file(
+    explicit_path: Path | None = None,
+    *,
+    no_env_file: bool = False,
+    cwd: Path | None = None,
+) -> tuple[Path | None, dict[str, str]]:
+    """Load environment defaults from .env without overriding existing os.environ keys."""
+    if no_env_file:
+        return None, {}
+
+    target: Path | None = None
+    if explicit_path is not None:
+        candidate = explicit_path.expanduser()
+        if not candidate.is_file():
+            raise SystemExit(f"Env file not found: {candidate}")
+        target = candidate
+    else:
+        base_dir = cwd if cwd is not None else Path.cwd()
+        for candidate in (base_dir / ".env", default_config_dir() / "worker.env"):
+            if candidate.is_file():
+                target = candidate
+                break
+
+    if target is None:
+        return None, {}
+
+    values = parse_dotenv(target.read_text(encoding="utf-8"))
+    applied: dict[str, str] = {}
+    for key, value in values.items():
+        if key not in os.environ:
+            os.environ[key] = value
+            applied[key] = value
+    return target, applied
+
+
+def _env_str(name: str, default: str | None = None) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip()
+    return cleaned if cleaned else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid integer for environment variable {name}: {raw!r}") from exc
+
+
+def _env_float(name: str, default: float | None) -> float | None:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid float for environment variable {name}: {raw!r}") from exc
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    lowered = raw.lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise SystemExit(f"Invalid boolean for environment variable {name}: {raw!r}")
+
+
+def _add_env_options(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    default_path: Any = argparse.SUPPRESS if suppress_default else None
+    default_flag: Any = argparse.SUPPRESS if suppress_default else False
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=default_path,
+        help="Path to .env file (default: ./.env or ~/.config/wildstring-transcribe/worker.env).",
+    )
+    parser.add_argument(
+        "--no-env-file",
+        action="store_true",
+        default=default_flag,
+        help="Disable automatic loading of .env / worker.env.",
+    )
 
 
 def _split_hotwords(values: list[str] | None, hotwords_file: Path | None) -> list[str]:
@@ -113,7 +281,7 @@ def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]
 def _add_backend_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--engine",
-        default=None,
+        default=_env_str("WILDSTRING_ENGINE"),
         help="Transcription engine ID (e.g. moss-hf, moss-vllm). Overrides --backend.",
     )
     parser.add_argument(
@@ -127,14 +295,34 @@ def _add_backend_options(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="ASR/diarization model directory or Hugging Face repo ID.",
     )
-    parser.add_argument("--revision", default=None, help="Optional HF model revision/commit.")
-    parser.add_argument("--vllm-base-url", default=None, help="OpenAI-compatible vLLM base URL.")
-    parser.add_argument("--vllm-model", default=None, help="Served vLLM model name.")
-    parser.add_argument("--vllm-api-key", default="EMPTY", help="vLLM bearer API key.")
-    parser.add_argument("--vllm-timeout", type=float, default=600.0)
+    parser.add_argument(
+        "--revision",
+        default=_env_str("WILDSTRING_TRANSCRIBE_REVISION"),
+        help="Optional HF model revision/commit.",
+    )
+    parser.add_argument(
+        "--vllm-base-url",
+        default=_env_str("WILDSTRING_VLLM_BASE_URL"),
+        help="OpenAI-compatible vLLM base URL.",
+    )
+    parser.add_argument(
+        "--vllm-model",
+        default=_env_str("WILDSTRING_VLLM_MODEL"),
+        help="Served vLLM model name.",
+    )
+    parser.add_argument(
+        "--vllm-api-key",
+        default=_env_str("WILDSTRING_VLLM_API_KEY", "EMPTY"),
+        help="vLLM bearer API key.",
+    )
+    parser.add_argument(
+        "--vllm-timeout",
+        type=float,
+        default=_env_float("WILDSTRING_VLLM_TIMEOUT", 600.0),
+    )
     parser.add_argument(
         "--voiceprint-backend",
-        default=os.environ.get("WILDSTRING_VOICEPRINT_BACKEND", DEFAULT_VOICEPRINT_BACKEND),
+        default=_env_str("WILDSTRING_VOICEPRINT_BACKEND", DEFAULT_VOICEPRINT_BACKEND),
         choices=[
             "campplus-onnx",
             "campplus",
@@ -158,21 +346,40 @@ def _add_backend_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--voiceprint-threads",
         type=int,
-        default=int(os.environ.get("WILDSTRING_VOICEPRINT_THREADS", "2")),
+        default=_env_int("WILDSTRING_VOICEPRINT_THREADS", 2),
         help="CPU threads for ONNX voiceprint inference (default: 2).",
     )
-    parser.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, cpu.")
-    parser.add_argument("--dtype", default="auto", help="Model precision: auto, bf16, fp16, fp32.")
+    parser.add_argument(
+        "--device",
+        default=_env_str("WILDSTRING_DEVICE", "auto"),
+        help="Compute device: auto, cuda, mps, cpu.",
+    )
+    parser.add_argument(
+        "--dtype",
+        default=_env_str("WILDSTRING_DTYPE", "auto"),
+        help="Model precision: auto, bf16, fp16, fp32.",
+    )
     parser.add_argument(
         "--voiceprint-device",
-        default="auto",
+        default=_env_str("WILDSTRING_VOICEPRINT_DEVICE", "auto"),
         help="Voiceprint device: auto, cuda, mps, cpu.",
     )
-    parser.add_argument("--chunk-sec", type=float, default=None, help="Target chunk seconds.")
-    parser.add_argument("--overlap-sec", type=float, default=15.0, help="Chunk overlap seconds.")
+    parser.add_argument(
+        "--chunk-sec",
+        type=float,
+        default=_env_float("WILDSTRING_CHUNK_SEC", None),
+        help="Target chunk seconds.",
+    )
+    parser.add_argument(
+        "--overlap-sec",
+        type=float,
+        default=_env_float("WILDSTRING_OVERLAP_SEC", 15.0),
+        help="Chunk overlap seconds.",
+    )
     parser.add_argument(
         "--no-voiceprint",
         action="store_true",
+        default=_env_bool("WILDSTRING_NO_VOICEPRINT", False),
         help="Skip speaker embeddings and cue seed extraction.",
     )
 
@@ -182,14 +389,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wildstring-transcribe",
         description="WildString cross-platform podcast transcription & speaker voiceprint worker.",
     )
+    log_level_default = (_env_str("WILDSTRING_LOG_LEVEL", "INFO") or "INFO").upper()
     parser.add_argument(
         "--log-level",
-        default="INFO",
+        default=log_level_default,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
+    _add_env_options(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
     local_p = sub.add_parser("local", help="Transcribe a local audio file to segments.json.")
+    _add_env_options(local_p, suppress_default=True)
     local_p.add_argument("audio", type=Path, help="Input audio file path.")
     local_p.add_argument("--out-dir", type=Path, default=None, help="Output directory.")
     local_p.add_argument(
@@ -218,33 +428,50 @@ def build_parser() -> argparse.ArgumentParser:
     _add_backend_options(local_p)
 
     worker_p = sub.add_parser("worker", help="Run stateless HTTP pull worker against WildString.")
+    _add_env_options(worker_p, suppress_default=True)
     worker_p.add_argument(
         "--server",
-        default=os.environ.get("WILDSTRING_SERVER_URL"),
+        default=_env_str("WILDSTRING_SERVER_URL"),
         help="WildString server base URL (or WILDSTRING_SERVER_URL).",
     )
     worker_p.add_argument(
         "--token",
-        default=os.environ.get("WILDSTRING_WORKER_TOKEN"),
+        default=_env_str("WILDSTRING_WORKER_TOKEN"),
         help="Worker bearer token (or WILDSTRING_WORKER_TOKEN).",
     )
     worker_p.add_argument(
         "--worker-name",
-        default=os.environ.get("WILDSTRING_WORKER_NAME") or socket.gethostname(),
+        default=_env_str("WILDSTRING_WORKER_NAME") or socket.gethostname(),
         help="Worker node identifier.",
     )
     worker_p.add_argument("--once", action="store_true", help="Claim at most one cycle and exit.")
     worker_p.add_argument(
         "--job-types",
-        default=os.environ.get("WILDSTRING_WORKER_JOB_TYPES", "auto"),
+        default=_env_str("WILDSTRING_WORKER_JOB_TYPES", "auto"),
         help="Comma-separated job types to claim: auto, transcribe, voiceprint_only.",
     )
-    worker_p.add_argument("--poll-interval", type=float, default=30.0)
-    worker_p.add_argument("--idle-unload-sec", type=float, default=120.0)
-    worker_p.add_argument("--lease-heartbeat-sec", type=float, default=60.0)
+    worker_p.add_argument(
+        "--poll-interval",
+        type=float,
+        default=_env_float("WILDSTRING_POLL_INTERVAL", 30.0),
+        help="Idle polling interval in seconds (or WILDSTRING_POLL_INTERVAL).",
+    )
+    worker_p.add_argument(
+        "--idle-unload-sec",
+        type=float,
+        default=_env_float("WILDSTRING_IDLE_UNLOAD_SEC", 120.0),
+        help="Unload models from GPU/RAM after idle seconds (or WILDSTRING_IDLE_UNLOAD_SEC).",
+    )
+    worker_p.add_argument(
+        "--lease-heartbeat-sec",
+        type=float,
+        default=_env_float("WILDSTRING_LEASE_HEARTBEAT_SEC", 60.0),
+        help="Background lease-heartbeat interval in seconds (or WILDSTRING_LEASE_HEARTBEAT_SEC).",
+    )
     _add_backend_options(worker_p)
 
-    sub.add_parser("check", help="Print runtime, device, ffmpeg, and engine diagnostics.")
+    check_p = sub.add_parser("check", help="Print runtime, device, ffmpeg, and engine diagnostics.")
+    _add_env_options(check_p, suppress_default=True)
     return parser
 
 
@@ -488,13 +715,51 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         client.close()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _configure_logging(log_level: str) -> None:
+    level = getattr(logging, log_level.upper(), logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, args.log_level),
+        level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    if level > logging.DEBUG:
+        # Suppress noisy per-request HTTPX polling/heartbeat logs unless --log-level DEBUG.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def _warn_env_file_permissions(env_path: Path, loaded_keys: dict[str, str]) -> None:
+    if os.name != "posix" or "WILDSTRING_WORKER_TOKEN" not in loaded_keys:
+        return
+    try:
+        mode = env_path.stat().st_mode
+    except OSError:
+        return
+    if mode & 0o077:
+        LOGGER.warning(
+            "Env file %s contains WILDSTRING_WORKER_TOKEN and is readable by group/others; "
+            "run `chmod 600 %s` to tighten permissions.",
+            env_path,
+            env_path,
+        )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    explicit_env_file, no_env_file = _extract_env_file_flags(raw_argv)
+    loaded_env_path, loaded_env_keys = load_env_file(explicit_env_file, no_env_file=no_env_file)
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    _configure_logging(args.log_level)
+
+    if loaded_env_path is not None:
+        if args.command != "check":
+            LOGGER.info(
+                "Loaded %d env default(s) from %s",
+                len(loaded_env_keys),
+                loaded_env_path,
+            )
+        _warn_env_file_permissions(loaded_env_path, loaded_env_keys)
 
     if args.command == "check":
         print(json.dumps(_run_check(), ensure_ascii=False, indent=2))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 import threading
@@ -36,6 +37,8 @@ from wildstring_transcribe.voiceprint import (
     extract_cue_seeds,
     resolve_local_speakers,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _emit_progress(
@@ -119,6 +122,7 @@ def run_transcription_pipeline(
             run_dir / "audio_16k.wav",
         )
         _check_audio_not_truncated(audio_duration_sec, expected_duration_sec)
+        LOGGER.info("Normalized audio to 16 kHz mono WAV (duration=%.1fs)", audio_duration_sec)
         context = EngineContext(
             runtime=runtime,
             work_dir=run_dir,
@@ -153,6 +157,7 @@ def run_transcription_pipeline(
                 engine_result.total_chunks,
                 time.monotonic() - started,
             )
+            vp_started = time.monotonic()
             cluster_embeddings = extract_cluster_embeddings_from_audio(
                 wav16k,
                 merged_segments,
@@ -166,6 +171,13 @@ def run_transcription_pipeline(
                 wav16k,
                 cue_candidates,
                 voiceprint_extractor,
+            )
+            LOGGER.info(
+                "Voiceprint extraction finished in %.1fs (model=%s, clusters=%d, cue_seeds=%d)",
+                time.monotonic() - vp_started,
+                embedding_model_id,
+                len(cluster_embeddings),
+                len(cue_seeds),
             )
             if resolve_speakers_locally:
                 final_segments, speaker_map = resolve_local_speakers(
@@ -261,6 +273,7 @@ def run_voiceprint_pipeline(
             run_dir / "audio_16k.wav",
         )
         _check_audio_not_truncated(audio_duration_sec, expected_duration_sec)
+        LOGGER.info("Normalized audio to 16 kHz mono WAV (duration=%.1fs)", audio_duration_sec)
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Voiceprint job cancelled before voiceprint extraction")
         _emit_progress(progress_callback, "voiceprint", 1, 1, time.monotonic() - started)
