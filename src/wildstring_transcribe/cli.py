@@ -468,6 +468,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_float("WILDSTRING_LEASE_HEARTBEAT_SEC", 60.0),
         help="Background lease-heartbeat interval in seconds (or WILDSTRING_LEASE_HEARTBEAT_SEC).",
     )
+    worker_p.add_argument(
+        "--status-host",
+        default=_env_str("WILDSTRING_STATUS_HOST", "127.0.0.1"),
+        help="Bind host for optional read-only status web UI (default: 127.0.0.1; set 0.0.0.0 or Tailscale IP to access remotely).",
+    )
+    worker_p.add_argument(
+        "--status-port",
+        type=int,
+        default=_env_int("WILDSTRING_STATUS_PORT", 0),
+        help="Bind port for optional read-only status web UI (0 disables; or WILDSTRING_STATUS_PORT).",
+    )
     _add_backend_options(worker_p)
 
     check_p = sub.add_parser("check", help="Print runtime, device, ffmpeg, and engine diagnostics.")
@@ -692,6 +703,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         overlap_sec=args.overlap_sec,
         chunk_target_sec=args.chunk_sec,
         job_types=job_types,
+        status_host=args.status_host,
+        status_port=args.status_port,
     )
     client = WildStringWorkerClient(
         server_url=config.server_url,
