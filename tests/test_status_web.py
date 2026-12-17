@@ -10,7 +10,11 @@ import urllib.request
 import pytest
 
 from wildstring_transcribe import cli
-from wildstring_transcribe.status_web import StatusWebServer, WorkerStatusTracker
+from wildstring_transcribe.status_web import (
+    StatusWebServer,
+    WorkerStatusTracker,
+    _parse_nvidia_smi_csv,
+)
 
 
 def test_status_tracker_lifecycle_and_secret_redaction() -> None:
@@ -151,3 +155,23 @@ def test_cli_status_host_and_port_env_and_flags(monkeypatch) -> None:
     )
     assert args_override.status_host == "0.0.0.0"
     assert args_override.status_port == 9001
+
+
+def test_parse_nvidia_smi_csv() -> None:
+    parsed = _parse_nvidia_smi_csv("NVIDIA GeForce RTX 5060 Laptop GPU, 97, 3461, 8151, 65\n")
+    assert parsed == {
+        "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+        "utilization_pct": 97,
+        "used_mib": 3461,
+        "total_mib": 8151,
+        "temperature_c": 65,
+    }
+    partial = _parse_nvidia_smi_csv("Tesla T4, [N/A], 1024, 15360, N/A\n")
+    assert partial == {
+        "name": "Tesla T4",
+        "utilization_pct": None,
+        "used_mib": 1024,
+        "total_mib": 15360,
+        "temperature_c": None,
+    }
+    assert _parse_nvidia_smi_csv("") is None
