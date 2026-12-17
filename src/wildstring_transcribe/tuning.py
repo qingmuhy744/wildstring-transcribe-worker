@@ -493,11 +493,12 @@ def build_worker_telemetry(
         gpu_data = None
 
     payload: dict[str, Any] = {
-        "gpu": gpu_data,
         "models_loaded": bool(models_loaded),
         "active_job_id": str(active_job_id) if active_job_id else None,
         "version": str(version),
     }
+    if gpu_data is not None:
+        payload["gpu"] = gpu_data
     if tuning is not None:
         payload["tuning"] = tuning.to_telemetry_dict()
     return payload

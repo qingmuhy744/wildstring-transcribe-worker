@@ -23,7 +23,10 @@ LOGGER = logging.getLogger(__name__)
 _TOKEN_REDACT_RE = re.compile(r"\bwstw_[A-Za-z0-9_-]{6,}\b")
 _GPU_CACHE_LOCK = threading.Lock()
 _GPU_CACHE: dict[int, tuple[float, dict[str, Any] | None]] = {}
-_GPU_CACHE_TTL_SEC = 1.5
+_GPU_REFRESH_IN_FLIGHT: set[int] = set()
+_GPU_CACHE_TTL_SEC = 5.0
+_GPU_CACHE_MAX_AGE_SEC = 30.0
+_NVIDIA_SMI_TIMEOUT_SEC = 4.0
 
 
 def _utc_iso_now() -> str:
@@ -87,39 +90,91 @@ def _parse_nvidia_smi_csv(output: str) -> dict[str, Any] | None:
     return None
 
 
-def _query_nvidia_smi(device_idx: int) -> dict[str, Any] | None:
+def _run_nvidia_smi_subprocess(device_idx: int) -> dict[str, Any] | None:
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                nvidia_smi,
+                f"--id={device_idx}",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=_NVIDIA_SMI_TIMEOUT_SEC,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return _parse_nvidia_smi_csv(proc.stdout)
+    except (OSError, subprocess.SubprocessError):
+        # Best-effort telemetry only; fall back gracefully when nvidia-smi is unavailable.
+        return None
+    return None
+
+
+def _trigger_nvidia_smi_refresh(device_idx: int) -> None:
+    with _GPU_CACHE_LOCK:
+        if device_idx in _GPU_REFRESH_IN_FLIGHT:
+            return
+        _GPU_REFRESH_IN_FLIGHT.add(device_idx)
+
+    def _worker() -> None:
+        try:
+            result = _run_nvidia_smi_subprocess(device_idx)
+            ts = time.monotonic()
+            with _GPU_CACHE_LOCK:
+                _GPU_CACHE[device_idx] = (ts, dict(result) if result is not None else None)
+        finally:
+            with _GPU_CACHE_LOCK:
+                _GPU_REFRESH_IN_FLIGHT.discard(device_idx)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"gpu-telemetry-{device_idx}",
+        daemon=True,
+    )
+    thread.start()
+
+
+def _query_nvidia_smi(device_idx: int, *, allow_blocking: bool = False) -> dict[str, Any] | None:
     now = time.monotonic()
     with _GPU_CACHE_LOCK:
         cached = _GPU_CACHE.get(device_idx)
-        if cached is not None and (now - cached[0]) < _GPU_CACHE_TTL_SEC:
-            return dict(cached[1]) if cached[1] is not None else None
+        if cached is not None:
+            age = now - cached[0]
+            if age < _GPU_CACHE_TTL_SEC:
+                return dict(cached[1]) if cached[1] is not None else None
+            if not allow_blocking:
+                stale_ok = (
+                    dict(cached[1])
+                    if (cached[1] is not None and age <= _GPU_CACHE_MAX_AGE_SEC)
+                    else None
+                )
+            else:
+                stale_ok = None
+        else:
+            stale_ok = None
 
-    nvidia_smi = shutil.which("nvidia-smi")
-    result: dict[str, Any] | None = None
-    if nvidia_smi:
-        try:
-            proc = subprocess.run(
-                [
-                    nvidia_smi,
-                    f"--id={device_idx}",
-                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=1.5,
-                check=False,
-            )
-            if proc.returncode == 0:
-                result = _parse_nvidia_smi_csv(proc.stdout)
-        except (OSError, subprocess.SubprocessError):
-            # Best-effort telemetry only; fall back gracefully when nvidia-smi is unavailable.
-            result = None
+    if not allow_blocking:
+        # Never block critical claim/progress paths waiting on cold nvidia-smi wakeups.
+        _trigger_nvidia_smi_refresh(device_idx)
+        return stale_ok
 
+    result = _run_nvidia_smi_subprocess(device_idx)
     with _GPU_CACHE_LOCK:
-        _GPU_CACHE[device_idx] = (now, dict(result) if result is not None else None)
+        _GPU_CACHE[device_idx] = (time.monotonic(), dict(result) if result is not None else None)
     return result
+
+
+def warm_gpu_telemetry(device: str) -> None:
+    """Kick off a non-blocking background GPU sample so warm data is ready without blocking startup."""
+    if not device.startswith("cuda"):
+        return
+    _trigger_nvidia_smi_refresh(_parse_cuda_index(device))
 
 
 _GPU_TELEMETRY_NUMERIC_KEYS: tuple[str, ...] = (
@@ -133,9 +188,12 @@ _GPU_TELEMETRY_NUMERIC_KEYS: tuple[str, ...] = (
 )
 
 
-def sample_gpu_telemetry(device: str) -> dict[str, Any] | None:
-    """Return bounded, cached, whitelisted GPU telemetry (present numeric values only) or None."""
-    raw = _read_gpu_snapshot(device)
+def sample_gpu_telemetry(device: str, *, allow_blocking: bool = False) -> dict[str, Any] | None:
+    """Return bounded, cached, non-blocking whitelisted GPU telemetry or None.
+
+    Never imports heavy ML modules (such as ``torch``) and never initializes a CUDA context.
+    """
+    raw = _read_gpu_snapshot(device, allow_blocking=allow_blocking)
     if not raw:
         return None
     out: dict[str, Any] = {}
@@ -151,21 +209,24 @@ def sample_gpu_telemetry(device: str) -> dict[str, Any] | None:
     return out or None
 
 
-def _read_gpu_snapshot(device: str) -> dict[str, Any] | None:
-    """Combine nvidia-smi telemetry (utilization/VRAM/temp) with loaded PyTorch CUDA stats."""
+def _read_gpu_snapshot(device: str, *, allow_blocking: bool = False) -> dict[str, Any] | None:
+    """Combine cached nvidia-smi telemetry with already-initialized PyTorch CUDA stats."""
     if not device.startswith("cuda"):
         return None
     dev_idx = _parse_cuda_index(device)
     snapshot: dict[str, Any] = {}
 
-    smi = _query_nvidia_smi(dev_idx)
+    smi = _query_nvidia_smi(dev_idx, allow_blocking=allow_blocking)
     if smi is not None:
         snapshot.update(smi)
 
+    # Read PyTorch CUDA counters ONLY if torch is already imported AND its CUDA context is live.
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None and hasattr(torch_mod, "cuda"):
         try:
-            if torch_mod.cuda.is_available():
+            is_init_fn = getattr(torch_mod.cuda, "is_initialized", None)
+            cuda_live = bool(is_init_fn()) if callable(is_init_fn) else False
+            if cuda_live and torch_mod.cuda.is_available():
                 props = torch_mod.cuda.get_device_properties(dev_idx)
                 snapshot.setdefault("name", str(props.name))
                 snapshot["allocated_mib"] = int(
