@@ -6,6 +6,8 @@ import datetime
 import json
 import logging
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +21,9 @@ from wildstring_transcribe import PROTOCOL_VERSION, __version__
 
 LOGGER = logging.getLogger(__name__)
 _TOKEN_REDACT_RE = re.compile(r"\bwstw_[A-Za-z0-9_-]{6,}\b")
+_GPU_CACHE_LOCK = threading.Lock()
+_GPU_CACHE: dict[int, tuple[float, dict[str, Any] | None]] = {}
+_GPU_CACHE_TTL_SEC = 1.5
 
 
 def _utc_iso_now() -> str:
@@ -40,32 +45,117 @@ def _sanitize_server_url(server_url: str) -> str:
     return f"{parts.scheme}://{host}{port}"
 
 
-def _read_gpu_snapshot(device: str) -> dict[str, Any] | None:
-    """Read live CUDA memory stats if torch is already loaded (never imports torch lazily)."""
-    if not device.startswith("cuda"):
-        return None
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is None or not hasattr(torch_mod, "cuda"):
+def _parse_cuda_index(device: str) -> int:
+    if ":" in device:
+        try:
+            return max(0, int(device.split(":", 1)[1]))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _parse_optional_int(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.upper() in {"N/A", "[N/A]", "NONE"}:
         return None
     try:
-        if not torch_mod.cuda.is_available():
-            return None
-        dev_idx = torch_mod.cuda.current_device()
-        props = torch_mod.cuda.get_device_properties(dev_idx)
-        allocated = int(round(torch_mod.cuda.memory_allocated(dev_idx) / (1024 * 1024)))
-        reserved = int(round(torch_mod.cuda.memory_reserved(dev_idx) / (1024 * 1024)))
-        peak = int(round(torch_mod.cuda.max_memory_allocated(dev_idx) / (1024 * 1024)))
-        total = int(round(props.total_memory / (1024 * 1024)))
-        return {
-            "name": str(props.name),
-            "allocated_mib": allocated,
-            "reserved_mib": reserved,
-            "peak_mib": peak,
-            "total_mib": total,
-        }
-    except Exception:
-        # Best-effort telemetry only; never break status rendering.
+        return int(round(float(cleaned)))
+    except ValueError:
         return None
+
+
+def _parse_nvidia_smi_csv(output: str) -> dict[str, Any] | None:
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = [part.strip() for part in stripped.split(",")]
+        if len(parts) < 4:
+            continue
+        name = parts[0]
+        util = _parse_optional_int(parts[1])
+        used_mib = _parse_optional_int(parts[2])
+        total_mib = _parse_optional_int(parts[3])
+        temp_c = _parse_optional_int(parts[4]) if len(parts) >= 5 else None
+        return {
+            "name": name,
+            "utilization_pct": util,
+            "used_mib": used_mib,
+            "total_mib": total_mib,
+            "temperature_c": temp_c,
+        }
+    return None
+
+
+def _query_nvidia_smi(device_idx: int) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _GPU_CACHE_LOCK:
+        cached = _GPU_CACHE.get(device_idx)
+        if cached is not None and (now - cached[0]) < _GPU_CACHE_TTL_SEC:
+            return dict(cached[1]) if cached[1] is not None else None
+
+    nvidia_smi = shutil.which("nvidia-smi")
+    result: dict[str, Any] | None = None
+    if nvidia_smi:
+        try:
+            proc = subprocess.run(
+                [
+                    nvidia_smi,
+                    f"--id={device_idx}",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                result = _parse_nvidia_smi_csv(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            # Best-effort telemetry only; fall back gracefully when nvidia-smi is unavailable.
+            result = None
+
+    with _GPU_CACHE_LOCK:
+        _GPU_CACHE[device_idx] = (now, dict(result) if result is not None else None)
+    return result
+
+
+def _read_gpu_snapshot(device: str) -> dict[str, Any] | None:
+    """Combine nvidia-smi telemetry (utilization/VRAM/temp) with loaded PyTorch CUDA stats."""
+    if not device.startswith("cuda"):
+        return None
+    dev_idx = _parse_cuda_index(device)
+    snapshot: dict[str, Any] = {}
+
+    smi = _query_nvidia_smi(dev_idx)
+    if smi is not None:
+        snapshot.update(smi)
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and hasattr(torch_mod, "cuda"):
+        try:
+            if torch_mod.cuda.is_available():
+                props = torch_mod.cuda.get_device_properties(dev_idx)
+                snapshot.setdefault("name", str(props.name))
+                snapshot["allocated_mib"] = int(
+                    round(torch_mod.cuda.memory_allocated(dev_idx) / (1024 * 1024))
+                )
+                snapshot["reserved_mib"] = int(
+                    round(torch_mod.cuda.memory_reserved(dev_idx) / (1024 * 1024))
+                )
+                snapshot["peak_mib"] = int(
+                    round(torch_mod.cuda.max_memory_allocated(dev_idx) / (1024 * 1024))
+                )
+                snapshot.setdefault("total_mib", int(round(props.total_memory / (1024 * 1024))))
+        except Exception:
+            # Best-effort telemetry only; never break status rendering.
+            LOGGER.debug("PyTorch CUDA memory telemetry unavailable", exc_info=True)
+
+    if not snapshot:
+        return None
+    return snapshot
 
 
 class _StatusLogHandler(logging.Handler):
@@ -452,9 +542,10 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="sub" id="voiceprint-info">-</div>
       </div>
       <div class="card">
-        <h2>GPU / Memory</h2>
+        <h2>GPU / VRAM</h2>
         <div class="metric" id="gpu-mem">-</div>
-        <div class="bar"><div class="bar-fill" id="gpu-bar"></div></div>
+        <div class="bar"><div class="bar-fill" id="gpu-util-bar"></div></div>
+        <div class="bar" style="margin-top:6px"><div class="bar-fill" id="gpu-bar"></div></div>
         <div class="sub" id="gpu-name">-</div>
       </div>
       <div class="card">
@@ -538,14 +629,26 @@ _DASHBOARD_HTML = """<!doctype html>
       $("voiceprint-info").textContent = `vp: ${caps.voiceprint_model || "disabled"}`;
 
       if (data.gpu) {
-        const pct = data.gpu.total_mib > 0 ? Math.min(100, Math.round((data.gpu.allocated_mib / data.gpu.total_mib) * 100)) : 0;
-        $("gpu-mem").textContent = `${data.gpu.allocated_mib} / ${data.gpu.total_mib} MiB`;
-        $("gpu-bar").style.width = `${pct}%`;
-        $("gpu-name").textContent = `${data.gpu.name} (peak ${data.gpu.peak_mib} MiB)`;
+        const used = data.gpu.used_mib != null ? data.gpu.used_mib : data.gpu.allocated_mib;
+        const total = data.gpu.total_mib;
+        const vramPct = total > 0 && used != null ? Math.min(100, Math.round((used / total) * 100)) : 0;
+        const util = data.gpu.utilization_pct;
+        const headline = [];
+        if (util != null) headline.push(`GPU ${util}%`);
+        if (used != null && total != null) headline.push(`${used}/${total} MiB`);
+        $("gpu-mem").textContent = headline.length ? headline.join(" · ") : (caps.device || "cuda");
+        $("gpu-util-bar").style.width = util != null ? `${Math.min(100, Math.max(0, util))}%` : "0%";
+        $("gpu-bar").style.width = `${vramPct}%`;
+        const details = [data.gpu.name || caps.device];
+        if (data.gpu.temperature_c != null) details.push(`${data.gpu.temperature_c}°C`);
+        if (data.gpu.allocated_mib != null) details.push(`proc ${data.gpu.allocated_mib} MiB`);
+        if (data.gpu.peak_mib != null) details.push(`peak ${data.gpu.peak_mib} MiB`);
+        $("gpu-name").textContent = details.filter(Boolean).join(" · ");
       } else {
         $("gpu-mem").textContent = caps.device || "cpu";
+        $("gpu-util-bar").style.width = "0%";
         $("gpu-bar").style.width = "0%";
-        $("gpu-name").textContent = "VRAM telemetry available once CUDA loads";
+        $("gpu-name").textContent = "No CUDA telemetry available";
       }
 
       $("uptime").textContent = fmtDur(data.uptime_sec);
