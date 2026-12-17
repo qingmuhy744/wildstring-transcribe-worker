@@ -88,6 +88,19 @@ uv run wildstring-transcribe local podcast.mp3 \
   --out-dir ./out/ep407
 ```
 
+### Local Lyrics Forced Alignment (Static → Dynamic LRC / ELRC)
+
+Align plain static lyrics or calibrate an existing drifted LRC while preserving original lyric text verbatim (requires `--extra lyrics-align`, e.g. `make sync-lyrics`):
+
+```bash
+uv run --extra lyrics-align wildstring-transcribe align-lyrics song.flac \
+  --lyrics lyrics.txt \
+  --out-dir ./out/song-lyrics \
+  --lead-ms 80
+```
+
+Outputs `aligned.lrc`, `aligned.elrc` (word-timed), and `wildstring_lyrics.json` (`wildstring.sidecar.lyrics.v1` compatible). Automatically routes Chinese songs to native Hanzi CTC (`wav2vec2-large-xlsr-53-chinese-zh-cn`) and English/multilingual songs to `MMS-FA`.
+
 ### WildString Pull Worker
 
 Copy `.env.example` to `.env` (gitignored; restrict with `chmod 600 .env`) or `~/.config/wildstring-transcribe/worker.env` so tokens never appear in shell history:
@@ -126,7 +139,7 @@ uv run --extra all wildstring-transcribe worker --status-host 0.0.0.0 --status-p
 
 All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
-See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, and [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the empirical voiceprint model & parameter selection report.
+See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
 
 ## Development
 

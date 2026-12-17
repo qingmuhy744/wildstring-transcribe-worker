@@ -299,6 +299,7 @@ class CompletePayload:
     worker_name: str | None = None
     speaker_map: dict[str, str] | None = None
     chunk_plan: ChunkPlan | None = None
+    lyrics_result: dict[str, Any] | None = None
 
     def to_worker_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -313,6 +314,8 @@ class CompletePayload:
         }
         if self.worker_name is not None:
             payload["worker_name"] = self.worker_name
+        if self.lyrics_result is not None:
+            payload["lyrics_result"] = self.lyrics_result
         return payload
 
     def to_local_dict(self) -> dict[str, Any]:
@@ -342,22 +345,30 @@ class ClaimedJob:
     input_segments: list[TranscriptSegment] = field(default_factory=list)
     language: str | None = None
     extra_options: dict[str, Any] = field(default_factory=dict)
+    lyrics_text: str | None = None
+    lyrics_mode: str = "align"
+    lyrics_bilingual_interleaved: bool = False
+    lyrics_lead_ms: int = 0
+    track_title: str | None = None
+    track_artists: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClaimedJob:
         raw_job_id = data.get("job_id") or data.get("id")
         if not raw_job_id:
             raise ValueError("Claimed job payload missing 'job_id'")
-        raw_episode_id = data.get("episode_id")
+        job_type = str(data.get("job_type") or "transcribe").strip().lower()
+        if job_type not in {"transcribe", "voiceprint_only", "lyrics_align"}:
+            raise ValueError(f"Unsupported job_type: {job_type!r}")
+        raw_episode_id = data.get("episode_id") or (
+            data.get("track_id") if job_type == "lyrics_align" else None
+        )
         if not raw_episode_id:
             raise ValueError("Claimed job payload missing 'episode_id'")
         chunk_target = data.get("chunk_target_sec")
         fetch_mode = str(data.get("audio_fetch_mode") or "source_first").strip().lower()
         if fetch_mode not in {"source_first", "nas_only"}:
             fetch_mode = "source_first"
-        job_type = str(data.get("job_type") or "transcribe").strip().lower()
-        if job_type not in {"transcribe", "voiceprint_only"}:
-            raise ValueError(f"Unsupported job_type: {job_type!r}")
         raw_sha = data.get("audio_sha256")
         audio_sha256 = str(raw_sha).strip().lower() if raw_sha and str(raw_sha).strip() else None
         raw_dur = data.get("audio_duration_sec")
@@ -372,6 +383,19 @@ class ClaimedJob:
         extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else {}
         raw_lang = data.get("language")
         language = str(raw_lang).strip() if raw_lang and str(raw_lang).strip() else None
+        raw_lyrics = data.get("lyrics_text")
+        lyrics_text = (
+            str(raw_lyrics) if isinstance(raw_lyrics, str) and raw_lyrics.strip() else None
+        )
+        lyrics_mode = str(data.get("lyrics_mode") or "align").strip().lower()
+        if lyrics_mode not in {"align", "calibrate"}:
+            lyrics_mode = "align"
+        raw_artists = data.get("track_artists") or []
+        track_artists = (
+            [str(a).strip() for a in raw_artists if str(a).strip()]
+            if isinstance(raw_artists, list)
+            else []
+        )
         return cls(
             job_id=str(raw_job_id),
             episode_id=str(raw_episode_id),
@@ -391,6 +415,12 @@ class ClaimedJob:
             input_segments=input_segments,
             language=language,
             extra_options=extra_options,
+            lyrics_text=lyrics_text,
+            lyrics_mode=lyrics_mode,
+            lyrics_bilingual_interleaved=bool(data.get("lyrics_bilingual_interleaved", False)),
+            lyrics_lead_ms=max(0, int(data.get("lyrics_lead_ms") or 0)),
+            track_title=str(data["track_title"]).strip() if data.get("track_title") else None,
+            track_artists=track_artists,
         )
 
 

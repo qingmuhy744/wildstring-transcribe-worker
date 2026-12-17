@@ -27,6 +27,16 @@ from wildstring_transcribe import (
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
 from wildstring_transcribe.engines.registry import create_engine, list_engines
 from wildstring_transcribe.exporters import export_segments_json, export_srt, export_txt
+from wildstring_transcribe.lyrics_align import (
+    DEFAULT_LYRICS_ALIGNER,
+    DEFAULT_VOCAL_SEPARATOR,
+    DEFAULT_W2V_ZH_MODEL,
+    create_lyrics_aligner,
+    create_vocal_separator,
+    export_enhanced_lrc,
+    export_lrc,
+    run_lyrics_alignment_pipeline,
+)
 from wildstring_transcribe.pipeline import run_transcription_pipeline
 from wildstring_transcribe.runtime import (
     WorkerRuntime,
@@ -259,7 +269,7 @@ def _parse_formats(raw: str) -> list[str]:
 def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]:
     if not raw or raw.strip().lower() == "auto":
         return ("transcribe",) if no_voiceprint else ("transcribe", "voiceprint_only")
-    valid = {"transcribe", "voiceprint_only"}
+    valid = {"transcribe", "voiceprint_only", "lyrics_align"}
     chosen: list[str] = []
     for part in raw.split(","):
         jt = part.strip().lower()
@@ -267,7 +277,7 @@ def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]
             continue
         if jt not in valid:
             raise SystemExit(
-                f"Unsupported job type {jt!r}; choose from transcribe, voiceprint_only"
+                f"Unsupported job type {jt!r}; choose from transcribe, voiceprint_only, lyrics_align"
             )
         if jt not in chosen:
             chosen.append(jt)
@@ -448,7 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument(
         "--job-types",
         default=_env_str("WILDSTRING_WORKER_JOB_TYPES", "auto"),
-        help="Comma-separated job types to claim: auto, transcribe, voiceprint_only.",
+        help="Comma-separated job types to claim: auto, transcribe, voiceprint_only, lyrics_align.",
     )
     worker_p.add_argument(
         "--poll-interval",
@@ -479,7 +489,88 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_int("WILDSTRING_STATUS_PORT", 0),
         help="Bind port for optional read-only status web UI (0 disables; or WILDSTRING_STATUS_PORT).",
     )
+    worker_p.add_argument(
+        "--lyrics-separator",
+        default=_env_str("WILDSTRING_LYRICS_SEPARATOR", DEFAULT_VOCAL_SEPARATOR),
+        choices=["demucs", "none"],
+        help="Vocal separator for lyrics_align jobs (default: demucs).",
+    )
+    worker_p.add_argument(
+        "--lyrics-aligner",
+        default=_env_str("WILDSTRING_LYRICS_ALIGNER", DEFAULT_LYRICS_ALIGNER),
+        choices=["auto", "w2v-zh", "mms-fa"],
+        help="CTC aligner backend for lyrics_align jobs (default: auto).",
+    )
+    worker_p.add_argument(
+        "--lyrics-zh-model",
+        default=_env_str("WILDSTRING_LYRICS_ZH_MODEL", DEFAULT_W2V_ZH_MODEL),
+        help="Hugging Face repo ID or local path for Chinese CTC aligner.",
+    )
     _add_backend_options(worker_p)
+
+    align_p = sub.add_parser(
+        "align-lyrics",
+        help="Force-align static lyrics or calibrate an existing LRC against a song audio file.",
+    )
+    _add_env_options(align_p, suppress_default=True)
+    align_p.add_argument("audio", type=Path, help="Input song audio file path.")
+    align_p.add_argument(
+        "--lyrics",
+        type=Path,
+        required=True,
+        help="Path to plain static lyrics (.txt) or existing LRC (.lrc) to calibrate.",
+    )
+    align_p.add_argument("--out-dir", type=Path, default=None, help="Output directory.")
+    align_p.add_argument(
+        "--separator",
+        default=_env_str("WILDSTRING_LYRICS_SEPARATOR", DEFAULT_VOCAL_SEPARATOR),
+        choices=["demucs", "none"],
+        help="Vocal separator backend (default: demucs).",
+    )
+    align_p.add_argument(
+        "--aligner",
+        default=_env_str("WILDSTRING_LYRICS_ALIGNER", DEFAULT_LYRICS_ALIGNER),
+        choices=["auto", "w2v-zh", "mms-fa"],
+        help="CTC aligner backend (default: auto -> w2v-zh for Chinese, mms-fa otherwise).",
+    )
+    align_p.add_argument(
+        "--zh-model",
+        default=_env_str("WILDSTRING_LYRICS_ZH_MODEL", DEFAULT_W2V_ZH_MODEL),
+        help="Hugging Face repo ID or local path for Chinese CTC aligner.",
+    )
+    align_p.add_argument(
+        "--language",
+        default=None,
+        help="Optional language override (auto, zh, en, multilingual).",
+    )
+    align_p.add_argument("--title", default=None, help="Optional song title for header filtering.")
+    align_p.add_argument(
+        "--artist",
+        action="append",
+        default=None,
+        help="Optional artist name for header filtering (repeatable).",
+    )
+    align_p.add_argument(
+        "--bilingual-interleaved",
+        action="store_true",
+        help="Treat alternating lines as original + translation pairs.",
+    )
+    align_p.add_argument(
+        "--lead-ms",
+        type=int,
+        default=0,
+        help="Optional visual lead-in offset in ms (e.g. 80-100ms for player display).",
+    )
+    align_p.add_argument(
+        "--device",
+        default=_env_str("WILDSTRING_DEVICE", "auto"),
+        help="Compute device: auto, cuda, mps, cpu.",
+    )
+    align_p.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Keep separated vocal stem WAV in output directory.",
+    )
 
     check_p = sub.add_parser("check", help="Print runtime, device, ffmpeg, and engine diagnostics.")
     _add_env_options(check_p, suppress_default=True)
@@ -531,7 +622,10 @@ def _run_check() -> dict[str, Any]:
             "httpx",
             "sherpa_onnx",
             "torch",
+            "torchaudio",
             "transformers",
+            "demucs",
+            "pypinyin",
             "speechbrain",
         )
     }
@@ -677,6 +771,72 @@ def _cmd_local(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_align_lyrics(args: argparse.Namespace) -> int:
+    audio_path = args.audio.expanduser()
+    if not audio_path.is_file():
+        raise SystemExit(f"Audio file not found: {audio_path}")
+    lyrics_path = args.lyrics.expanduser()
+    if not lyrics_path.is_file():
+        raise SystemExit(f"Lyrics file not found: {lyrics_path}")
+
+    lyrics_text = lyrics_path.read_text(encoding="utf-8")
+    out_dir = (
+        args.out_dir.expanduser()
+        if args.out_dir is not None
+        else Path("out") / f"{audio_path.stem}-lyrics"
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    runtime = resolve_runtime(device=args.device)
+    separator = create_vocal_separator(args.separator, device=runtime.device)
+    aligner = create_lyrics_aligner(
+        args.aligner,
+        device=runtime.device,
+        zh_model=args.zh_model,
+    )
+    try:
+        result = run_lyrics_alignment_pipeline(
+            audio_path,
+            lyrics_text,
+            runtime,
+            separator=separator,
+            aligner=aligner,
+            title=args.title,
+            artists=args.artist,
+            language=args.language,
+            bilingual_interleaved=bool(args.bilingual_interleaved),
+            lead_ms=max(0, int(args.lead_ms)),
+            work_dir=(out_dir / "work") if args.keep_temp else None,
+            keep_temp=bool(args.keep_temp),
+        )
+    finally:
+        separator.unload()
+        aligner.unload()
+
+    lrc_path = out_dir / "aligned.lrc"
+    elrc_path = out_dir / "aligned.elrc"
+    bundle_path = out_dir / "wildstring_lyrics.json"
+    lrc_path.write_text(export_lrc(result), encoding="utf-8")
+    elrc_path.write_text(export_enhanced_lrc(result), encoding="utf-8")
+    bundle_path.write_text(
+        json.dumps(result.to_wildstring_bundle(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    summary = {
+        "audio": str(audio_path),
+        "lyrics": str(lyrics_path),
+        "out_dir": str(out_dir),
+        "lrc_file": str(lrc_path),
+        "elrc_file": str(elrc_path),
+        "bundle_file": str(bundle_path),
+        "calibration": result.calibration.to_dict() if result.calibration is not None else None,
+        "metrics": result.metrics.to_dict(),
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_worker(args: argparse.Namespace) -> int:
     if not args.server:
         raise SystemExit("--server (or WILDSTRING_SERVER_URL) is required for worker mode")
@@ -685,6 +845,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
     job_types = _parse_job_types(args.job_types, no_voiceprint=args.no_voiceprint)
     need_engine = "transcribe" in job_types
+    need_lyrics = "lyrics_align" in job_types
     runtime = resolve_runtime(
         device=args.device,
         dtype=args.dtype,
@@ -692,6 +853,20 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         voiceprint_device=args.voiceprint_device,
     )
     transcriber, voiceprint_extractor = _build_backends(args, runtime, need_engine=need_engine)
+    lyrics_separator = (
+        create_vocal_separator(args.lyrics_separator, device=runtime.device)
+        if need_lyrics
+        else None
+    )
+    lyrics_aligner = (
+        create_lyrics_aligner(
+            args.lyrics_aligner,
+            device=runtime.device,
+            zh_model=args.lyrics_zh_model,
+        )
+        if need_lyrics
+        else None
+    )
     config = WorkerConfig(
         server_url=args.server,
         token=args.token,
@@ -720,6 +895,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             transcriber,
             runtime,
             voiceprint_extractor=voiceprint_extractor,
+            lyrics_separator=lyrics_separator,
+            lyrics_aligner=lyrics_aligner,
         )
     except WorkerAuthError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -735,9 +912,9 @@ def _configure_logging(log_level: str) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     if level > logging.DEBUG:
-        # Suppress noisy per-request HTTPX polling/heartbeat logs unless --log-level DEBUG.
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        # Suppress noisy per-request HTTPX polling/heartbeat/HF-hub logs unless --log-level DEBUG.
+        for noisy_logger in ("httpx", "httpcore", "httpx2", "httpcore2"):
+            logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
 
 def _warn_env_file_permissions(env_path: Path, loaded_keys: dict[str, str]) -> None:
@@ -779,6 +956,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "local":
         return _cmd_local(args)
+    if args.command == "align-lyrics":
+        return _cmd_align_lyrics(args)
     if args.command == "worker":
         return _cmd_worker(args)
     parser.error(f"Unknown command: {args.command}")

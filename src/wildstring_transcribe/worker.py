@@ -22,6 +22,11 @@ from typing import Any
 from wildstring_transcribe import PROTOCOL_VERSION
 from wildstring_transcribe.chunking import probe_duration
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
+from wildstring_transcribe.lyrics_align import (
+    LyricsAlignerBackend,
+    VocalSeparator,
+    run_lyrics_alignment_pipeline,
+)
 from wildstring_transcribe.pipeline import (
     ensure_transcription_engine,
     run_transcription_pipeline,
@@ -33,6 +38,7 @@ from wildstring_transcribe.schemas import (
     ClaimedJob,
     CompletePayload,
     JobCancelledError,
+    PipelineMetrics,
 )
 from wildstring_transcribe.status_web import StatusWebServer, WorkerStatusTracker
 from wildstring_transcribe.voiceprint import VoiceprintBackend
@@ -775,6 +781,8 @@ def process_claimed_job(
     voiceprint_extractor: VoiceprintBackend | None = None,
     *,
     status_tracker: WorkerStatusTracker | None = None,
+    lyrics_separator: VocalSeparator | None = None,
+    lyrics_aligner: LyricsAlignerBackend | None = None,
 ) -> dict[str, Any]:
     """Download audio, execute transcribe or voiceprint_only pipeline, and submit completion."""
     interval = config.lease_heartbeat_sec
@@ -807,6 +815,19 @@ def process_claimed_job(
                 raise WorkerJobError(
                     f"Job {job.job_id} requires a transcription engine, but worker is voiceprint-only",
                     error_code="unsupported_job_type",
+                    retryable=False,
+                )
+        elif job.job_type == "lyrics_align":
+            if lyrics_aligner is None:
+                raise WorkerJobError(
+                    f"Job {job.job_id} requires a lyrics aligner backend, but none is configured",
+                    error_code="unsupported_job_type",
+                    retryable=False,
+                )
+            if not job.lyrics_text:
+                raise WorkerJobError(
+                    f"Lyrics alignment job {job.job_id} missing lyrics_text",
+                    error_code="missing_lyrics_text",
                     retryable=False,
                 )
         else:
@@ -891,6 +912,57 @@ def process_claimed_job(
                 audio_sha256=reported_sha256,
                 expected_duration_sec=job.audio_duration_sec,
             )
+        elif job.job_type == "lyrics_align":
+            if lyrics_aligner is None or not job.lyrics_text:
+                raise WorkerJobError(
+                    f"Job {job.job_id} cannot execute lyrics_align without aligner and lyrics_text",
+                    error_code="unsupported_job_type",
+                    retryable=False,
+                )
+            lyrics_res = run_lyrics_alignment_pipeline(
+                download.path,
+                job.lyrics_text,
+                runtime,
+                separator=lyrics_separator,
+                aligner=lyrics_aligner,
+                title=job.track_title,
+                artists=job.track_artists,
+                language=job.language,
+                bilingual_interleaved=job.lyrics_bilingual_interleaved,
+                lead_ms=job.lyrics_lead_ms,
+                work_dir=temp_dir / "work",
+                progress_callback=on_progress,
+                cancel_event=cancel_event,
+                audio_source=download.audio_source,
+                downloaded_bytes=download.downloaded_bytes,
+            )
+            elapsed_total = max(1e-6, lyrics_res.metrics.elapsed_sec)
+            payload = CompletePayload(
+                protocol_version=PROTOCOL_VERSION,
+                job_type="lyrics_align",
+                transcription_model=lyrics_res.metrics.aligner_model,
+                embedding_model=None,
+                segments=[],
+                cluster_embeddings={},
+                cue_seeds=[],
+                metrics=PipelineMetrics(
+                    audio_duration_sec=lyrics_res.metrics.audio_duration_sec,
+                    total_chunks=1,
+                    elapsed_sec=elapsed_total,
+                    realtime_factor=round(lyrics_res.metrics.audio_duration_sec / elapsed_total, 2),
+                    backend=f"lyrics-align:{lyrics_res.metrics.aligner}",
+                    device=runtime.device,
+                    dtype=runtime.dtype,
+                    transcription_model=lyrics_res.metrics.aligner_model,
+                    embedding_model=None,
+                    peak_vram_mib=lyrics_res.metrics.peak_vram_mib,
+                    audio_source=download.audio_source,
+                    downloaded_bytes=download.downloaded_bytes,
+                    audio_sha256=reported_sha256,
+                ),
+                worker_name=config.worker_name,
+                lyrics_result=lyrics_res.to_protocol_dict(),
+            )
         else:
             if transcriber is None:
                 raise WorkerJobError(
@@ -967,6 +1039,8 @@ def run_worker_loop(
     runtime: WorkerRuntime,
     voiceprint_extractor: VoiceprintBackend | None = None,
     *,
+    lyrics_separator: VocalSeparator | None = None,
+    lyrics_aligner: LyricsAlignerBackend | None = None,
     stop_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
@@ -986,9 +1060,11 @@ def run_worker_loop(
             and jt not in effective_job_types
         ):
             effective_job_types.append(jt)
+        elif jt == "lyrics_align" and lyrics_aligner is not None and jt not in effective_job_types:
+            effective_job_types.append(jt)
     if not effective_job_types:
         raise ValueError(
-            "Worker has no runnable job types (configure a transcription engine and/or voiceprint backend)"
+            "Worker has no runnable job types (configure a transcription engine, voiceprint backend, or lyrics aligner)"
         )
 
     if threading.current_thread() is threading.main_thread():
@@ -1021,6 +1097,11 @@ def run_worker_loop(
         ),
         "audio_codecs": list(SUPPORTED_AUDIO_CODECS),
         "prefer_compact_nas_audio": True,
+        "lyrics_align": lyrics_aligner is not None,
+        "lyrics_aligner": lyrics_aligner.aligner_id if lyrics_aligner is not None else None,
+        "lyrics_separator": (
+            lyrics_separator.separator_id if lyrics_separator is not None else None
+        ),
     }
 
     last_active = time.monotonic()
@@ -1057,6 +1138,10 @@ def run_worker_loop(
             engine.unload()
         if voiceprint_extractor is not None:
             voiceprint_extractor.unload()
+        if lyrics_separator is not None:
+            lyrics_separator.unload()
+        if lyrics_aligner is not None:
+            lyrics_aligner.unload()
         models_active = False
         tracker.mark_models_unloaded()
 
@@ -1111,6 +1196,8 @@ def run_worker_loop(
                         runtime,
                         voiceprint_extractor=voiceprint_extractor,
                         status_tracker=tracker,
+                        lyrics_separator=lyrics_separator,
+                        lyrics_aligner=lyrics_aligner,
                     )
                 except WorkerAuthError:
                     raise

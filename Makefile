@@ -11,7 +11,7 @@ export UV_CACHE_DIR ?= $(CURDIR)/.cache/uv
 export PRE_COMMIT_HOME ?= $(CURDIR)/.cache/pre-commit
 RUN = $(UV) run --frozen
 
-.PHONY: help setup sync sync-gpu check-env worker worker-once worker-voiceprint check hooks-check lint format format-check security test clean
+.PHONY: help setup sync sync-gpu sync-lyrics check-env worker worker-once worker-voiceprint check hooks-check lint format format-check security test clean
 
 help: ## Show available commands
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  make %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -21,6 +21,9 @@ sync: ## Install locked dependencies and dev tools
 
 sync-gpu: ## Install full GPU transcription + ONNX voiceprint extras
 	$(UV) sync --frozen --extra all
+
+sync-lyrics: ## Install optional lyrics forced-alignment extras (Demucs + torchaudio + pypinyin)
+	$(UV) sync --frozen --extra all --extra lyrics-align
 
 check-env: ## Print device, ffmpeg, module, and model cache diagnostics
 	$(RUN) wildstring-transcribe check
