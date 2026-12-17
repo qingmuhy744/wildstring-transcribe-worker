@@ -32,6 +32,14 @@ voiceprint-ecapa = [
   "torchaudio>=2.6",
   "torch>=2.6",
 ]
+lyrics-align = [
+  "transformers>=5.6.0,<6.0.0",
+  "safetensors>=0.6.2",
+  "torch>=2.6",
+  "torchaudio>=2.6",
+  "demucs>=4.0",
+  "pypinyin>=0.53",
+]
 all = [
   "transformers>=5.6.0,<6.0.0",
   "safetensors>=0.6.2",

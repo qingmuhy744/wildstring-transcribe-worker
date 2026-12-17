@@ -213,7 +213,27 @@ Request:
 }
 ```
 
-Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
+Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
+
+### 3.6 Optional `lyrics_align` Job Type
+
+Workers started with `--job-types ...,lyrics_align` advertise `"lyrics_align"` in `capabilities.job_types` (plus `capabilities.lyrics_align = true`, `lyrics_aligner`, `lyrics_separator`).
+
+Claim payload fields for `job_type = "lyrics_align"`:
+- `track_id` (or `episode_id`): target track identifier.
+- `source_audio_url` / `nas_audio_url`: song audio stream.
+- `lyrics_text` (required): plain static lyrics or existing LRC to calibrate (preserved verbatim).
+- `lyrics_mode`: `"align"` (default) or `"calibrate"`.
+- `lyrics_bilingual_interleaved`: `bool` (optional, default `false`).
+- `lyrics_lead_ms`: `int` (optional visual lead-in offset in ms, default `0`).
+- `track_title` / `track_artists`: optional metadata hints for credit-header filtering.
+
+Complete payload sets `job_type = "lyrics_align"` and includes `lyrics_result`:
+- `bundle`: WildString `wildstring.sidecar.lyrics.v1` JSON object (`lines[].time_ms`, `end_ms`, `words[]`, optional `layers.translation`).
+- `lrc` / `enhanced_lrc`: standard and word-timed LRC strings.
+- `line_diagnostics`: per-line confidence (`0..1`), `low_confidence` flag, and `old_time_ms` / `offset_ms` diff.
+- `calibration`: when input had timestamps, reports `median_offset_ms`, `offset_iqr_ms`, `within_150ms_ratio`, `is_uniform_offset`, and `recommended_strategy` (`"global_offset"` vs `"realign"`).
+- `metrics`: vocal separation & forced-alignment latency and VRAM telemetry.
 
 ## 4. WildString Local `segments.json` Compatibility
 
