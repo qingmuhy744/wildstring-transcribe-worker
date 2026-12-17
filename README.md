@@ -139,6 +139,29 @@ uv run --extra all wildstring-transcribe worker --status-host 0.0.0.0 --status-p
 
 All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_TUNING_MODE`, `WILDSTRING_TUNING_PREFERENCE`, `WILDSTRING_VRAM_LIMIT_MIB`, `WILDSTRING_WAIT_LIMIT_SEC`, `WILDSTRING_WORKER_PREFETCH` / `--prefetch` / `--no-prefetch`, `WILDSTRING_DISABLE_VOCAL_CACHE`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
+### Local Tuning & Protocol v1 Notes
+
+```bash
+# Default auto: conservative baseline (540/270/180s, no prefetch) on unmeasured hardware;
+# auto-enables batch (360s + 1-slot prefetch) on verified RTX 5060 Laptop (moss-hf bf16)
+# or after >=2 / >=180s local transcribe samples when VRAM is healthy.
+WILDSTRING_TUNING_PREFERENCE=auto uv run wildstring-transcribe worker
+
+# Explicit throughput vs low-latency song-wait preferences (capped by device baseline & budgets)
+WILDSTRING_TUNING_PREFERENCE=batch uv run wildstring-transcribe worker        # targets 360s + 1-slot prefetch
+WILDSTRING_TUNING_PREFERENCE=interactive uv run wildstring-transcribe worker  # targets 180s + 1-slot prefetch
+
+# Bounded wait target (bounds chunk downward only; e.g. 60s picks 180s interactive on 6-7x RTX 5060)
+WILDSTRING_TUNING_MODE=bounded WILDSTRING_WAIT_LIMIT_SEC=60 uv run wildstring-transcribe worker
+
+# Fixed mode or explicit locks (CLI > env > .env always take precedence over auto)
+WILDSTRING_TUNING_MODE=fixed WILDSTRING_CHUNK_SEC=240 uv run wildstring-transcribe worker --no-prefetch
+```
+
+- **Single-slot prefetch & idle unload defaults**: Background prefetch is bounded to 1 slot, never runs under `--once` or on nodes without `transcribe` (reported as `prefetch: false` in telemetry), and pausing it at a safe boundary never drops an already-claimed lease. Default `idle_unload_sec` stays `120s` (tightened to `<= 60s` only under tight VRAM or OOM degradation; never auto-extended).
+- **Vocal stem cache**: Enabled by default (`--no-vocal-cache` / `WILDSTRING_DISABLE_VOCAL_CACHE=1` disables) and active **only** when `lyrics_align` is configured on the worker; reuses separated vocals across lyrics edits on the same audio, and reports `vocal_cache_enabled: false` when disabled or when `lyrics_align` is not enabled.
+- **Worker Protocol v1 compatibility**: All worker requests require `X-WildString-Worker-Protocol: 1` and `"protocol_version": 1` (HTTP `426 Upgrade Required` stops the worker immediately with exit code `3`). Always upgrade the WildString server and worker nodes together.
+
 See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
 
 ## Development
