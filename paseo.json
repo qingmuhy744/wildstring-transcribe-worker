@@ -7,11 +7,11 @@
   "scripts": {
     "worker": {
       "type": "service",
-      "command": "exec uv run --frozen --extra all wildstring-transcribe worker"
+      "command": "exec uv run --frozen --extra all wildstring-transcribe worker --status-host \"${WILDSTRING_STATUS_HOST:-0.0.0.0}\" --status-port \"${PORT:-0}\""
     },
     "worker-voiceprint": {
       "type": "service",
-      "command": "exec uv run --frozen --extra voiceprint-onnx wildstring-transcribe worker --job-types voiceprint_only"
+      "command": "exec uv run --frozen --extra voiceprint-onnx wildstring-transcribe worker --job-types voiceprint_only --status-host \"${WILDSTRING_STATUS_HOST:-0.0.0.0}\" --status-port \"${PORT:-0}\""
     },
     "worker-once": {
       "command": "uv run --frozen --extra all wildstring-transcribe worker --once"

@@ -34,6 +34,7 @@ from wildstring_transcribe.schemas import (
     CompletePayload,
     JobCancelledError,
 )
+from wildstring_transcribe.status_web import StatusWebServer, WorkerStatusTracker
 from wildstring_transcribe.voiceprint import VoiceprintBackend
 
 LOGGER = logging.getLogger(__name__)
@@ -116,6 +117,8 @@ class WorkerConfig:
     chunk_target_sec: float | None = None
     max_audio_bytes: int = MAX_AUDIO_BYTES
     job_types: tuple[str, ...] = ("transcribe", "voiceprint_only")
+    status_host: str = "127.0.0.1"
+    status_port: int = 0
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int]:
@@ -770,6 +773,8 @@ def process_claimed_job(
     transcriber: TranscriptionEngine | ChunkTranscriber | None,
     runtime: WorkerRuntime,
     voiceprint_extractor: VoiceprintBackend | None = None,
+    *,
+    status_tracker: WorkerStatusTracker | None = None,
 ) -> dict[str, Any]:
     """Download audio, execute transcribe or voiceprint_only pipeline, and submit completion."""
     interval = config.lease_heartbeat_sec
@@ -819,8 +824,21 @@ def process_claimed_job(
             job.audio_fetch_mode,
             f"{job.audio_duration_sec:.0f}s" if job.audio_duration_sec else "unknown",
         )
+        if status_tracker is not None:
+            status_tracker.mark_job_claimed(
+                job_id=job.job_id,
+                episode_id=job.episode_id,
+                job_type=job.job_type,
+                fetch_mode=job.audio_fetch_mode,
+                audio_duration_sec=job.audio_duration_sec,
+            )
         dl_started = time.monotonic()
         download = client.download_audio_with_metadata(job, temp_dir)
+        if status_tracker is not None:
+            status_tracker.mark_job_downloaded(
+                audio_source=download.audio_source,
+                downloaded_bytes=download.downloaded_bytes,
+            )
         LOGGER.info(
             "Downloaded audio for job %s via %s (%.2f MiB in %.1fs)",
             job.job_id,
@@ -832,6 +850,12 @@ def process_claimed_job(
 
         def on_progress(stage: str, chunk: int, total_chunks: int, elapsed_sec: float) -> None:
             heartbeat.update(stage, chunk, total_chunks)
+            if status_tracker is not None:
+                status_tracker.mark_job_progress(
+                    stage=stage,
+                    chunk=chunk,
+                    total_chunks=total_chunks,
+                )
             try:
                 client.report_progress(
                     job.job_id,
@@ -897,6 +921,16 @@ def process_claimed_job(
                 extra_options=job.extra_options,
             )
         result = client.complete_job(job.job_id, payload)
+        if status_tracker is not None:
+            status_tracker.mark_job_finished(
+                status="completed",
+                segments=len(payload.segments),
+                clusters=len(payload.cluster_embeddings),
+                cue_seeds=len(payload.cue_seeds),
+                elapsed_sec=payload.metrics.elapsed_sec,
+                rtf=payload.metrics.realtime_factor,
+                audio_source=download.audio_source,
+            )
         LOGGER.info(
             "Completed job %s: segments=%d, clusters=%d, cue_seeds=%d, elapsed=%.1fs, rtf=%.2fx",
             job.job_id,
@@ -907,11 +941,19 @@ def process_claimed_job(
             payload.metrics.realtime_factor,
         )
         return result
-    except (WorkerAuthError, JobCancelledError):
+    except JobCancelledError as exc:
+        if status_tracker is not None:
+            status_tracker.mark_job_finished(status="cancelled", error=str(exc))
+        raise
+    except WorkerAuthError as exc:
+        if status_tracker is not None:
+            status_tracker.mark_job_finished(status="auth_error", error=str(exc))
         raise
     except Exception as exc:
         error_code, retryable = _classify_job_error(exc)
         client.fail_job(job.job_id, str(exc), error_code=error_code, retryable=retryable)
+        if status_tracker is not None:
+            status_tracker.mark_job_finished(status="failed", error=f"{error_code}: {exc}")
         raise
     finally:
         heartbeat.stop()
@@ -984,6 +1026,31 @@ def run_worker_loop(
     last_active = time.monotonic()
     models_active = False
 
+    tracker = WorkerStatusTracker(
+        worker_name=config.worker_name,
+        server_url=config.server_url,
+        job_types=tuple(effective_job_types),
+        engine_id=engine.engine_id if engine is not None else None,
+        device=runtime.device,
+        dtype=runtime.dtype,
+        voiceprint_model=(
+            voiceprint_extractor.embedding_model_id if voiceprint_extractor is not None else None
+        ),
+        poll_interval_sec=config.poll_interval_sec,
+        idle_unload_sec=config.idle_unload_sec,
+    )
+    status_log_handler: logging.Handler | None = None
+    status_server: StatusWebServer | None = None
+    if config.status_port > 0:
+        status_log_handler = tracker.attach_logger()
+        status_server = StatusWebServer(
+            tracker,
+            host=config.status_host,
+            port=config.status_port,
+        )
+        status_server.start()
+        LOGGER.info("Local status dashboard listening on %s", status_server.url)
+
     def _unload_all() -> None:
         nonlocal models_active
         if engine is not None:
@@ -991,6 +1058,7 @@ def run_worker_loop(
         if voiceprint_extractor is not None:
             voiceprint_extractor.unload()
         models_active = False
+        tracker.mark_models_unloaded()
 
     LOGGER.info(
         "Worker '%s' started (server=%s, job_types=%s, engine=%s, device=%s/%s, voiceprint=%s, poll=%.0fs)",
@@ -1013,6 +1081,7 @@ def run_worker_loop(
                 raise
             except Exception as exc:
                 consecutive_claim_errors += 1
+                tracker.mark_claim_error(str(exc), consecutive_claim_errors)
                 LOGGER.warning(
                     "Transient claim error (attempt %d): %s",
                     consecutive_claim_errors,
@@ -1041,6 +1110,7 @@ def run_worker_loop(
                         engine,
                         runtime,
                         voiceprint_extractor=voiceprint_extractor,
+                        status_tracker=tracker,
                     )
                 except WorkerAuthError:
                     raise
@@ -1054,6 +1124,7 @@ def run_worker_loop(
                     break
                 continue
 
+            tracker.mark_idle()
             if config.once or stop.is_set():
                 break
 
@@ -1068,6 +1139,11 @@ def run_worker_loop(
 
         return 0
     finally:
+        tracker.mark_stopped()
+        if status_server is not None:
+            status_server.stop()
+        if status_log_handler is not None:
+            tracker.detach_logger(status_log_handler)
         _unload_all()
         if prev_sigint is not None:
             signal.signal(signal.SIGINT, prev_sigint)
