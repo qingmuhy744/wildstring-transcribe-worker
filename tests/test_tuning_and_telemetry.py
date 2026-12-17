@@ -57,8 +57,11 @@ def _wav_bytes(seconds: float = 2.0) -> bytes:
     return buf.getvalue()
 
 
-def test_sample_gpu_telemetry_whitelist_caching_and_failures(monkeypatch) -> None:
+def test_sample_gpu_telemetry_non_blocking_caching_and_no_torch_init(monkeypatch) -> None:
+    import time
+
     status_web._GPU_CACHE.clear()
+    status_web._GPU_REFRESH_IN_FLIGHT.clear()
 
     # CPU / MPS return None without invoking nvidia-smi
     called = 0
@@ -73,43 +76,91 @@ def test_sample_gpu_telemetry_whitelist_caching_and_failures(monkeypatch) -> Non
     assert status_web.sample_gpu_telemetry("mps") is None
     assert called == 0
 
-    # Partial N/A nvidia-smi CSV omits missing numeric keys & caches within TTL
+    # Simulate a slow cold nvidia-smi wakeup (blocked until released)
+    started = threading.Event()
+    release = threading.Event()
     smi_calls = 0
 
-    def _mock_run(*_a, **_kw):
+    def _slow_mock_run(*_a, **_kw):
         nonlocal smi_calls
         smi_calls += 1
+        started.set()
+        release.wait(timeout=3.0)
         return SimpleNamespace(
             returncode=0,
             stdout="NVIDIA GeForce RTX 5060 Laptop GPU, N/A, 3417, 8151, [N/A]\n",
         )
 
-    monkeypatch.setattr(status_web.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
-    monkeypatch.setattr(status_web.subprocess, "run", _mock_run)
-    monkeypatch.delitem(status_web.sys.modules, "torch", raising=False)
+    # Also inject a fake uninitialized torch module: must NOT trigger CUDA init!
+    class _FakeCuda:
+        @staticmethod
+        def is_initialized() -> bool:
+            return False
 
-    snap1 = status_web.sample_gpu_telemetry("cuda:0")
-    snap2 = status_web.sample_gpu_telemetry("cuda:0")
-    assert smi_calls == 1  # cached!
-    assert snap1 == snap2
-    assert snap1 is not None
-    assert set(snap1.keys()) <= _ALLOWED_GPU_KEYS
-    assert snap1 == {
+        @staticmethod
+        def is_available() -> bool:
+            raise AssertionError("must not call is_available when CUDA context is not initialized")
+
+        @staticmethod
+        def get_device_properties(_idx: int):
+            raise AssertionError("must not initialize CUDA context for telemetry")
+
+    monkeypatch.setitem(status_web.sys.modules, "torch", SimpleNamespace(cuda=_FakeCuda()))
+    monkeypatch.setattr(status_web.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(status_web.subprocess, "run", _slow_mock_run)
+
+    # Cold non-blocking call MUST return None immediately (<100ms) while refreshing in background
+    t0 = time.monotonic()
+    snap_cold = status_web.sample_gpu_telemetry("cuda:0")
+    cold_elapsed = time.monotonic() - t0
+    assert snap_cold is None
+    assert cold_elapsed < 0.2
+    assert started.wait(timeout=2.0)
+
+    # Second concurrent call coalesces into the single in-flight background refresh
+    assert status_web.sample_gpu_telemetry("cuda:0") is None
+    assert smi_calls == 1
+
+    # Once background refresh finishes, subsequent calls hit cache immediately (<5ms)
+    release.set()
+    deadline = time.monotonic() + 2.0
+    snap_warm = None
+    while time.monotonic() < deadline:
+        snap_warm = status_web.sample_gpu_telemetry("cuda:0")
+        if snap_warm is not None:
+            break
+        time.sleep(0.01)
+
+    assert smi_calls == 1
+    assert snap_warm == {
         "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
         "used_mib": 3417,
         "total_mib": 8151,
     }
-    assert "utilization_pct" not in snap1
-    assert "temperature_c" not in snap1
+    assert set(snap_warm.keys()) <= _ALLOWED_GPU_KEYS
+    assert "utilization_pct" not in snap_warm
+    assert "temperature_c" not in snap_warm
 
-    # Timeout / subprocess failure degrades cleanly to None
+    # Expired cache (> _GPU_CACHE_MAX_AGE_SEC) is NOT reported as live
+    status_web._GPU_CACHE[0] = (
+        time.monotonic() - status_web._GPU_CACHE_MAX_AGE_SEC - 5.0,
+        {"name": "Stale GPU", "used_mib": 999, "total_mib": 8151},
+    )
+    release.clear()
+    started.clear()
+    assert status_web.sample_gpu_telemetry("cuda:0") is None
+    release.set()
+    # Wait briefly for background thread cleanup
+    time.sleep(0.05)
+
+    # Explicit blocking timeout failure degrades cleanly to None
     status_web._GPU_CACHE.clear()
 
     def _mock_timeout(*_a, **_kw):
-        raise subprocess.TimeoutExpired(cmd="nvidia-smi", timeout=1.5)
+        raise subprocess.TimeoutExpired(cmd="nvidia-smi", timeout=4.0)
 
     monkeypatch.setattr(status_web.subprocess, "run", _mock_timeout)
-    assert status_web.sample_gpu_telemetry("cuda:0") is None
+    assert status_web.sample_gpu_telemetry("cuda:0", allow_blocking=True) is None
 
 
 def test_build_worker_telemetry_strict_whitelist_no_leaks() -> None:
@@ -450,10 +501,10 @@ def test_worker_claim_and_progress_send_top_level_telemetry_without_status_web(
     assert len(claim_payloads) >= 2
     assert len(progress_payloads) >= 2
 
-    # First claim (idle): top-level telemetry present, active_job_id is None, no secrets leaked
+    # First claim (idle): top-level telemetry present, gpu omitted on CPU, active_job_id is None
     first_telem = claim_payloads[0]["telemetry"]
-    assert set(first_telem.keys()) == _ALLOWED_TELEMETRY_KEYS
-    assert first_telem["gpu"] is None
+    assert set(first_telem.keys()) <= _ALLOWED_TELEMETRY_KEYS
+    assert "gpu" not in first_telem
     assert first_telem["active_job_id"] is None
     assert first_telem["version"] == __version__
     assert first_telem["tuning"]["mode"] == "bounded"
@@ -473,7 +524,8 @@ def test_worker_claim_and_progress_send_top_level_telemetry_without_status_web(
     assert pod_progress_ids == {"job-pod-t"}
     assert song_progress_ids == {"job-song-t"}
     for _, pbody in progress_payloads:
-        assert set(pbody["telemetry"].keys()) == _ALLOWED_TELEMETRY_KEYS
+        assert set(pbody["telemetry"].keys()) <= _ALLOWED_TELEMETRY_KEYS
+        assert "gpu" not in pbody["telemetry"]
         assert "wstw_" not in json.dumps(pbody["telemetry"])
 
     # Profile store persisted measured outcomes per job_type without modifying any .env file

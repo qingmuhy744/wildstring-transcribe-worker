@@ -45,6 +45,7 @@ from wildstring_transcribe.status_web import (
     StatusWebServer,
     WorkerStatusTracker,
     sample_gpu_telemetry,
+    warm_gpu_telemetry,
 )
 from wildstring_transcribe.tuning import (
     HardwareFingerprint,
@@ -1543,6 +1544,8 @@ def run_worker_loop(
         if config.tuning_profile_path is not None
         else None
     )
+    if config.telemetry_enabled:
+        warm_gpu_telemetry(runtime.device)
     initial_gpu = sample_gpu_telemetry(runtime.device) if config.telemetry_enabled else None
     hw_fp = HardwareFingerprint(
         device=runtime.device,

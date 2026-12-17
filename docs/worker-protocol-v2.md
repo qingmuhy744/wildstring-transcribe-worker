@@ -88,12 +88,12 @@ Request:
 ```
 
 Top-level `telemetry` whitelist (optional on both `/claim` and `/progress`, NEVER nested inside `capabilities`):
-- `gpu`: `null` (when unavailable / CPU / MPS / sensor error) or object containing **only present** fields from `{name, utilization_pct, used_mib, total_mib, temperature_c, allocated_mib, reserved_mib, peak_mib}` (numeric fields omitted when unavailable).
+- `gpu` (optional): omitted when unavailable / CPU / MPS / before the first background sample completes, or an object containing **only present** fields from `{name, utilization_pct, used_mib, total_mib, temperature_c, allocated_mib, reserved_mib, peak_mib}` (numeric fields omitted when unavailable).
 - `models_loaded`: `bool`
 - `active_job_id`: `str | null` (the node's currently active foreground primary job; lease/prefetch/suspended ownership is derived server-side).
 - `version`: `str`
 - `tuning`: `{mode: "auto"|"bounded"|"fixed", source: "default"|"file"|"env"|"cli"|"measured", prefetch: bool, idle_unload_sec: number, chunk_target_sec: number, vram_limit_mib?: int, wait_limit_sec?: number}`.
-- Sampling is bounded (`1.5s` timeout), cached (`1.5s` TTL), fail-safe, and works without enabling the local HTTP status server (`status_port = 0`). Logs, URLs, credentials, file paths, lyrics, and history are **never** included.
+- Hardware sampling is strictly **non-blocking** on `/claim` and `/progress` critical paths: it reuses an in-memory cache (`5s` TTL, `30s` max serve window while a single coalesced background daemon thread refreshes with a `4s` subprocess timeout), omits `gpu` if no fresh sample is ready yet, never proactively imports `torch` or initializes a CUDA context, and works without enabling the local HTTP status server (`status_port = 0`). Logs, URLs, credentials, file paths, lyrics, and history are **never** included.
 
 Scheduling capability flags in `capabilities`:
 - `after_chunk: true`: advertised **only** when the node supports both `transcribe` and `lyrics_align` with chunk checkpointing enabled (disabled via `--no-after-chunk`).
