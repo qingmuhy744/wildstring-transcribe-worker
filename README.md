@@ -7,6 +7,19 @@ Cross-platform, stateless podcast transcription and speaker voiceprint worker fo
 - **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v1](docs/worker-protocol-v1.md) submission contract.
 - **Cross-Platform Pure Python + Lightweight NAS Container**: No `.sh` scripts; supports Linux/Windows CUDA (`bfloat16`, 540s chunks), macOS Apple Silicon MPS (`float16`, 270s chunks), remote `vllm` servers, and a standalone lightweight CPU Docker image (`Dockerfile`) for `voiceprint_only` jobs on NAS (~260 MB RAM, zero PyTorch).
 
+## Release v0.1.0
+
+Use [Worker v0.1.0](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.0) with WildString v0.9.1-alpha.6 or v0.9.1-alpha.7. The server and worker speak [Worker Protocol v1](docs/worker-protocol-v1.md). Stop older nodes before an upgrade and restart them once the server is ready.
+
+For a wheel installation, download the wheel and verify its SHA-256 against the release checksums. In a Python 3.11–3.13 virtual environment, install only the extras needed by this node. For local MOSS, ONNX voiceprints and lyrics alignment together, run:
+
+```bash
+python -m pip install './wildstring_transcribe_worker-0.1.0-py3-none-any.whl[all,lyrics-align]'
+wildstring-transcribe check
+```
+
+The wheel does not bundle model weights, FFmpeg or GPU drivers. Use the source archive for the `uv` and Makefile examples below. To align music, enable `lyrics_align` on the node and grant it access to the music library in WildString.
+
 ## Prerequisites
 
 - Python `>=3.11,<3.14`
@@ -160,7 +173,7 @@ WILDSTRING_TUNING_MODE=fixed WILDSTRING_CHUNK_SEC=240 uv run wildstring-transcri
 
 - **Single-slot prefetch & idle unload defaults**: Background prefetch is bounded to 1 slot, never runs under `--once` or on nodes without `transcribe` (reported as `prefetch: false` in telemetry), and pausing it at a safe boundary never drops an already-claimed lease. Default `idle_unload_sec` stays `120s` (tightened to `<= 60s` only under tight VRAM or OOM degradation; never auto-extended).
 - **Vocal stem cache**: Enabled by default (`--no-vocal-cache` / `WILDSTRING_DISABLE_VOCAL_CACHE=1` disables) and active **only** when `lyrics_align` is configured on the worker; reuses separated vocals across lyrics edits on the same audio, and reports `vocal_cache_enabled: false` when disabled or when `lyrics_align` is not enabled.
-- **Worker Protocol v1 compatibility**: All worker requests require `X-WildString-Worker-Protocol: 1` and `"protocol_version": 1` (HTTP `426 Upgrade Required` stops the worker immediately with exit code `3`). Always upgrade the WildString server and worker nodes together.
+- **Worker Protocol v1 compatibility**: All worker requests require `X-WildString-Worker-Protocol: 1`. The claim and complete request bodies also include `"protocol_version": 1` (HTTP `426 Upgrade Required` stops the worker immediately with exit code `3`). Always upgrade the WildString server and worker nodes together.
 
 See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
 
