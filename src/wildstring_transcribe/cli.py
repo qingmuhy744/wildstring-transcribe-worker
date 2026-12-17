@@ -525,9 +525,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     worker_p.add_argument(
         "--prefetch",
+        dest="prefetch",
         action="store_true",
         default=_env_bool("WILDSTRING_WORKER_PREFETCH", False),
         help="Enable bounded 1-slot background prefetching for podcast jobs.",
+    )
+    worker_p.add_argument(
+        "--no-prefetch",
+        dest="prefetch",
+        action="store_false",
+        help="Explicitly disable bounded 1-slot background prefetching.",
     )
     worker_p.add_argument(
         "--max-chunk-retries",
@@ -546,6 +553,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_str("WILDSTRING_TUNING_MODE", "auto"),
         choices=["auto", "bounded", "fixed"],
         help="Local hardware tuning mode: auto, bounded, fixed (default: auto).",
+    )
+    worker_p.add_argument(
+        "--tuning-preference",
+        default=_env_str("WILDSTRING_TUNING_PREFERENCE", "auto"),
+        choices=["auto", "batch", "interactive"],
+        help="Local tuning preference: auto, batch (360s+prefetch), interactive (180s+prefetch).",
     )
     worker_p.add_argument(
         "--vram-limit-mib",
@@ -904,17 +917,18 @@ def _resolve_tuning_field_sources(
     pre_env_keys: set[str],
     loaded_env_keys: dict[str, str],
 ) -> dict[str, str]:
-    mapping = (
-        ("tuning_mode", "--tuning-mode", "WILDSTRING_TUNING_MODE"),
-        ("prefetch", "--prefetch", "WILDSTRING_WORKER_PREFETCH"),
-        ("idle_unload_sec", "--idle-unload-sec", "WILDSTRING_IDLE_UNLOAD_SEC"),
-        ("chunk_target_sec", "--chunk-sec", "WILDSTRING_CHUNK_SEC"),
-        ("vram_limit_mib", "--vram-limit-mib", "WILDSTRING_VRAM_LIMIT_MIB"),
-        ("wait_limit_sec", "--wait-limit-sec", "WILDSTRING_WAIT_LIMIT_SEC"),
+    mapping: tuple[tuple[str, tuple[str, ...], str], ...] = (
+        ("tuning_mode", ("--tuning-mode",), "WILDSTRING_TUNING_MODE"),
+        ("tuning_preference", ("--tuning-preference",), "WILDSTRING_TUNING_PREFERENCE"),
+        ("prefetch", ("--prefetch", "--no-prefetch"), "WILDSTRING_WORKER_PREFETCH"),
+        ("idle_unload_sec", ("--idle-unload-sec",), "WILDSTRING_IDLE_UNLOAD_SEC"),
+        ("chunk_target_sec", ("--chunk-sec",), "WILDSTRING_CHUNK_SEC"),
+        ("vram_limit_mib", ("--vram-limit-mib",), "WILDSTRING_VRAM_LIMIT_MIB"),
+        ("wait_limit_sec", ("--wait-limit-sec",), "WILDSTRING_WAIT_LIMIT_SEC"),
     )
     sources: dict[str, str] = {}
-    for field_name, flag, env_key in mapping:
-        if _argv_has_flag(raw_argv, flag):
+    for field_name, flags, env_key in mapping:
+        if any(_argv_has_flag(raw_argv, flag) for flag in flags):
             sources[field_name] = "cli"
         elif env_key in pre_env_keys and os.environ.get(env_key, "").strip():
             sources[field_name] = "env"
@@ -977,6 +991,7 @@ def _cmd_worker(
         max_chunk_retries=max(0, int(args.max_chunk_retries)),
         vocal_cache_enabled=not bool(args.no_vocal_cache),
         tuning_mode=args.tuning_mode,
+        tuning_preference=args.tuning_preference,
         vram_limit_mib=args.vram_limit_mib,
         wait_limit_sec=args.wait_limit_sec,
         tuning_field_sources=tuning_field_sources,

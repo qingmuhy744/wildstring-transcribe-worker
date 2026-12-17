@@ -149,6 +149,7 @@ class WorkerConfig:
     vocal_cache_enabled: bool = True
     vocal_cache_dir: Path | None = None
     tuning_mode: str = "auto"
+    tuning_preference: str = "auto"
     vram_limit_mib: int | None = None
     wait_limit_sec: float | None = None
     tuning_field_sources: dict[str, str] | None = None
@@ -894,14 +895,28 @@ class _BoundedPrefetcher:
             "job_types": ["transcribe"],
         }
         self._lock = threading.Lock()
+        self._enabled = True
         self._ready: _PrefetchedJob | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.fatal_error: Exception | None = None
 
+    def set_enabled(self, enabled: bool) -> None:
+        """Toggle future prefetch claims without dropping any already-claimed lease."""
+        with self._lock:
+            self._enabled = bool(enabled)
+
+    def update_capabilities(self, capabilities: dict[str, Any]) -> None:
+        with self._lock:
+            self._prefetch_caps = {
+                **capabilities,
+                "prefetch_only": True,
+                "job_types": ["transcribe"],
+            }
+
     def trigger(self) -> None:
         with self._lock:
-            if self._stop.is_set() or self._ready is not None:
+            if not self._enabled or self._stop.is_set() or self._ready is not None:
                 return
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -913,9 +928,13 @@ class _BoundedPrefetcher:
             self._thread.start()
 
     def _run_once(self) -> None:
+        with self._lock:
+            if not self._enabled or self._stop.is_set():
+                return
+            caps = dict(self._prefetch_caps)
         try:
             job = self._client.claim_job(
-                self._prefetch_caps,
+                caps,
                 telemetry=(
                     self._telemetry_provider() if self._telemetry_provider is not None else None
                 ),
@@ -1590,12 +1609,15 @@ def run_worker_loop(
             field_sources.setdefault("idle_unload_sec", "cli")
     current_tuning: ResolvedTuning = resolve_tuning(
         mode=config.tuning_mode,
+        preference=config.tuning_preference,
         runtime=runtime,
         requested_prefetch=config.enable_prefetch,
         requested_idle_unload_sec=config.idle_unload_sec,
         requested_chunk_target_sec=config.chunk_target_sec,
+        vocal_cache_enabled=config.vocal_cache_enabled,
         vram_limit_mib=config.vram_limit_mib,
         wait_limit_sec=config.wait_limit_sec,
+        engine_id=engine.engine_id if engine is not None else None,
         field_sources=field_sources,
         gpu_snapshot=initial_gpu if fp_key is not None else None,
         profile=stored_profile,
@@ -1685,56 +1707,79 @@ def run_worker_loop(
         want_prefetch = bool(
             current_tuning.prefetch and not config.once and "transcribe" in effective_job_types
         )
-        if want_prefetch and prefetcher is None:
-            prefetcher = _BoundedPrefetcher(
-                config,
-                client,
-                capabilities,
-                telemetry_provider=_telemetry_snapshot,
-            )
-        elif not want_prefetch and prefetcher is not None:
-            prefetcher.shutdown()
-            prefetcher = None
+        if want_prefetch:
+            if prefetcher is None:
+                prefetcher = _BoundedPrefetcher(
+                    config,
+                    client,
+                    capabilities,
+                    telemetry_provider=_telemetry_snapshot,
+                )
+            else:
+                prefetcher.update_capabilities(capabilities)
+                prefetcher.set_enabled(True)
+        elif prefetcher is not None:
+            # Pause new prefetch claims without dropping any already-claimed prefetched lease.
+            prefetcher.set_enabled(False)
 
-    def _maybe_resolve_cuda_identity_at_boundary() -> None:
+    def _reevaluate_tuning_at_boundary() -> None:
         nonlocal fp_key, current_tuning
-        if (
-            fp_key is not None
-            or not runtime.device.startswith("cuda")
-            or not config.telemetry_enabled
-        ):
-            return
-        latest_gpu = sample_gpu_telemetry(runtime.device)
-        new_fp = _compute_fp_key(latest_gpu)
-        if new_fp is None:
-            return
-        fp_key = new_fp
-        prof = tuning_store.get_profile(fp_key) if tuning_store is not None else None
+        latest_gpu = sample_gpu_telemetry(runtime.device) if config.telemetry_enabled else None
+        resolved_now = False
+        if fp_key is None and runtime.device.startswith("cuda") and config.telemetry_enabled:
+            new_fp = _compute_fp_key(latest_gpu)
+            if new_fp is not None:
+                fp_key = new_fp
+                resolved_now = True
+
+        prof = (
+            tuning_store.get_profile(fp_key)
+            if (tuning_store is not None and fp_key is not None)
+            else None
+        )
+        prev_tuple = (
+            current_tuning.strategy,
+            current_tuning.chunk_target_sec,
+            current_tuning.prefetch,
+            current_tuning.idle_unload_sec,
+            current_tuning.source,
+        )
         current_tuning = resolve_tuning(
             mode=config.tuning_mode,
+            preference=config.tuning_preference,
             runtime=runtime,
             requested_prefetch=config.enable_prefetch,
             requested_idle_unload_sec=config.idle_unload_sec,
             requested_chunk_target_sec=config.chunk_target_sec,
+            vocal_cache_enabled=config.vocal_cache_enabled,
             vram_limit_mib=config.vram_limit_mib,
             wait_limit_sec=config.wait_limit_sec,
+            engine_id=engine.engine_id if engine is not None else None,
             field_sources=field_sources,
-            gpu_snapshot=latest_gpu,
+            gpu_snapshot=latest_gpu if fp_key is not None else None,
             profile=prof,
         )
-        for warn_msg in current_tuning.warnings:
-            LOGGER.warning("Local tuning notice: %s", warn_msg)
         _sync_tuning_runtime()
-        LOGGER.info(
-            "Resolved CUDA hardware profile (%s, %s MiB) at job boundary: mode=%s, source=%s, chunk=%.0fs, idle_unload=%.0fs, prefetch=%s",
-            latest_gpu["name"] if latest_gpu else "unknown",
-            latest_gpu["total_mib"] if latest_gpu else "?",
-            current_tuning.mode,
-            current_tuning.source,
+        new_tuple = (
+            current_tuning.strategy,
             current_tuning.chunk_target_sec,
-            current_tuning.idle_unload_sec,
             current_tuning.prefetch,
+            current_tuning.idle_unload_sec,
+            current_tuning.source,
         )
+        if resolved_now or new_tuple != prev_tuple:
+            for warn_msg in current_tuning.warnings:
+                LOGGER.warning("Local tuning notice: %s", warn_msg)
+            LOGGER.info(
+                "Updated local tuning at safe job boundary: mode=%s, pref=%s, strategy=%s, source=%s, chunk=%.0fs, idle_unload=%.0fs, prefetch=%s",
+                current_tuning.mode,
+                current_tuning.preference,
+                current_tuning.strategy,
+                current_tuning.source,
+                current_tuning.chunk_target_sec,
+                current_tuning.idle_unload_sec,
+                current_tuning.prefetch,
+            )
 
     status_log_handler: logging.Handler | None = None
     status_server: StatusWebServer | None = None
@@ -1792,7 +1837,7 @@ def run_worker_loop(
     consecutive_job_failures = 0
     try:
         while not stop.is_set():
-            _maybe_resolve_cuda_identity_at_boundary()
+            _reevaluate_tuning_at_boundary()
             if prefetcher is not None and prefetcher.fatal_error is not None:
                 raise prefetcher.fatal_error
 
@@ -1905,7 +1950,8 @@ def run_worker_loop(
                         outcome_sink=outcome_sink,
                     )
                     consecutive_job_failures = 0
-                    _maybe_resolve_cuda_identity_at_boundary()
+                    if fp_key is None:
+                        _reevaluate_tuning_at_boundary()
                     current_tuning, degraded_now = record_job_outcome(
                         tuning_store,
                         fp_key,
@@ -1937,7 +1983,8 @@ def run_worker_loop(
                     err_code, _ = _classify_job_error(exc)
                     if err_code == "inference_oom":
                         _unload_all()
-                        _maybe_resolve_cuda_identity_at_boundary()
+                        if fp_key is None:
+                            _reevaluate_tuning_at_boundary()
                         current_tuning, _ = record_job_outcome(
                             tuning_store,
                             fp_key,

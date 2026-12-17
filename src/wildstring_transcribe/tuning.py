@@ -18,6 +18,8 @@ from wildstring_transcribe.status_web import sample_gpu_telemetry
 LOGGER = logging.getLogger(__name__)
 
 TUNING_MODES: tuple[str, ...] = ("auto", "bounded", "fixed")
+TUNING_PREFERENCES: tuple[str, ...] = ("auto", "batch", "interactive")
+TUNING_STRATEGIES: tuple[str, ...] = ("baseline", "batch", "interactive", "custom")
 TUNING_SOURCES: tuple[str, ...] = ("default", "file", "env", "cli", "measured")
 _SOURCE_PRIORITY: dict[str, int] = {
     "default": 0,
@@ -27,9 +29,22 @@ _SOURCE_PRIORITY: dict[str, int] = {
     "cli": 4,
 }
 
-# Conservative RTF baselines used only to bound chunk duration downward when wait_limit_sec is set.
+# Strategy targets calibrated from RTX 5060 Laptop (8151 MiB CUDA MOSS bf16) 18-batch benchmarks:
+# - 540s no prefetch: 304.6s/batch, 131.6s song wait
+# - 360s + 1-slot prefetch (batch): 254.2s/batch, 83.4s song wait
+# - 180s + 1-slot prefetch (interactive): 272.9s/batch, 36.5s song wait
+# - 300s idle unload saved only 0.90s while holding 1733 MiB -> keep conservative 120s default.
+_BATCH_CHUNK_SEC = 360.0
+_INTERACTIVE_CHUNK_SEC = 180.0
+_MIN_WAIT_CHUNK_SEC = 60.0
+_WAIT_RTF_SAFETY_MARGIN = 0.65
+_AUTO_MIN_TRANSCRIBE_SAMPLES = 2
+_AUTO_MIN_TRANSCRIBE_AUDIO_SEC = 180.0
+_DEFAULT_FREE_VRAM_FLOOR_MIB = 3584
+
+# Conservative RTF baselines used when no local transcribe samples exist yet.
 _BASELINE_RTF_BY_DEVICE: dict[str, float] = {
-    "cuda": 8.0,
+    "cuda": 6.5,
     "mps": 3.0,
     "cpu": 1.0,
 }
@@ -40,6 +55,15 @@ def normalize_tuning_mode(raw: str | None) -> str:
     if mode not in TUNING_MODES:
         raise ValueError(f"Unsupported tuning mode: {raw!r}; choose from {', '.join(TUNING_MODES)}")
     return mode
+
+
+def normalize_tuning_preference(raw: str | None) -> str:
+    pref = (raw or "auto").strip().lower()
+    if pref not in TUNING_PREFERENCES:
+        raise ValueError(
+            f"Unsupported tuning preference: {raw!r}; choose from {', '.join(TUNING_PREFERENCES)}"
+        )
+    return pref
 
 
 def _device_family(device: str) -> str:
@@ -58,6 +82,25 @@ def _baseline_chunk_sec(device: str) -> float:
     if fam == "mps":
         return 270.0
     return 180.0
+
+
+def _is_verified_rtx5060_laptop_moss_bf16(
+    *,
+    runtime: WorkerRuntime,
+    gpu_snapshot: dict[str, Any] | None,
+    engine_id: str | None,
+) -> bool:
+    if not runtime.device.startswith("cuda") or runtime.dtype != "bfloat16":
+        return False
+    if not (engine_id and "moss" in engine_id.lower()):
+        return False
+    if not isinstance(gpu_snapshot, dict):
+        return False
+    name = str(gpu_snapshot.get("name") or "").lower()
+    total = gpu_snapshot.get("total_mib")
+    return (
+        "rtx 5060" in name and "laptop" in name and isinstance(total, int) and 7000 <= total <= 9200
+    )
 
 
 @dataclass(slots=True, frozen=True)
@@ -90,9 +133,12 @@ class ResolvedTuning:
 
     mode: str
     source: str
+    preference: str
+    strategy: str
     prefetch: bool
     idle_unload_sec: float
     chunk_target_sec: float
+    vocal_cache_enabled: bool = True
     vram_limit_mib: int | None = None
     wait_limit_sec: float | None = None
     locked_fields: frozenset[str] = field(default_factory=frozenset)
@@ -103,9 +149,12 @@ class ResolvedTuning:
         out: dict[str, Any] = {
             "mode": self.mode if self.mode in TUNING_MODES else "auto",
             "source": self.source if self.source in TUNING_SOURCES else "default",
+            "preference": self.preference if self.preference in TUNING_PREFERENCES else "auto",
+            "strategy": self.strategy if self.strategy in TUNING_STRATEGIES else "baseline",
             "prefetch": bool(self.prefetch),
             "idle_unload_sec": round(float(self.idle_unload_sec), 2),
             "chunk_target_sec": round(float(self.chunk_target_sec), 2),
+            "vocal_cache_enabled": bool(self.vocal_cache_enabled),
         }
         if self.vram_limit_mib is not None and self.vram_limit_mib > 0:
             out["vram_limit_mib"] = int(self.vram_limit_mib)
@@ -154,7 +203,6 @@ class TuningProfileStore:
     def save_profile(self, fingerprint_key: str, profile: dict[str, Any]) -> None:
         data = self._read_all()
         data["profiles"][fingerprint_key] = dict(profile)
-        # Keep profile store bounded to the 16 most recently updated hardware fingerprints.
         if len(data["profiles"]) > 16:
             sorted_keys = sorted(
                 data["profiles"].keys(),
@@ -176,22 +224,21 @@ def _highest_source(field_sources: dict[str, str], *, used_measured: bool) -> st
     return best
 
 
-def _estimate_measured_rtf(
-    profile: dict[str, Any] | None, job_type: str = "transcribe"
-) -> float | None:
-    if not profile:
-        return None
+def _transcribe_sample_metrics(profile: dict[str, Any] | None) -> tuple[int, float, float | None]:
+    """Return ``(samples, total_audio_sec, measured_rtf)`` for transcribe jobs."""
+    if not isinstance(profile, dict):
+        return 0, 0.0, None
     by_type = profile.get("by_job_type")
     if not isinstance(by_type, dict):
-        return None
-    stats = by_type.get(job_type)
+        return 0, 0.0, None
+    stats = by_type.get("transcribe")
     if not isinstance(stats, dict):
-        return None
+        return 0, 0.0, None
+    samples = int(stats.get("samples") or 0)
     audio_sec = float(stats.get("audio_sec") or 0.0)
     wall_sec = float(stats.get("wall_sec") or 0.0)
-    if audio_sec > 0.0 and wall_sec > 0.0:
-        return audio_sec / wall_sec
-    return None
+    rtf = (audio_sec / wall_sec) if (audio_sec > 0.0 and wall_sec > 0.0) else None
+    return samples, audio_sec, rtf
 
 
 def resolve_tuning(
@@ -201,8 +248,11 @@ def resolve_tuning(
     requested_prefetch: bool,
     requested_idle_unload_sec: float,
     requested_chunk_target_sec: float | None,
+    preference: str = "auto",
+    vocal_cache_enabled: bool = True,
     vram_limit_mib: int | None = None,
     wait_limit_sec: float | None = None,
+    engine_id: str | None = None,
     field_sources: dict[str, str] | None = None,
     gpu_snapshot: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
@@ -210,11 +260,13 @@ def resolve_tuning(
     """Resolve effective local tuning parameters conservatively with manual precedence.
 
     Guarantees:
-    - Manual CLI / env / file settings are locked and never overwritten by auto/measured tuning.
+    - Manual CLI / env / file settings (including explicit prefetch=False) are locked.
     - Never enlarges ``chunk_target_sec`` above the device baseline (540/270/180s) automatically.
-    - Never swaps models or dtypes.
+    - Never extends idle_unload_sec beyond conservative 120s automatically.
+    - Never swaps models or dtypes, and never lets stale ``last_good`` lock out adaptation.
     """
     norm_mode = normalize_tuning_mode(mode)
+    norm_pref = normalize_tuning_preference(preference)
     sources = dict(field_sources or {})
     explicit_sources = {"cli", "env", "file"}
     locked: set[str] = {key for key, src in sources.items() if src in explicit_sources}
@@ -245,6 +297,19 @@ def resolve_tuning(
         else None
     )
 
+    samples, total_audio_sec, measured_rtf = _transcribe_sample_metrics(profile)
+    has_enough_samples = bool(
+        samples >= _AUTO_MIN_TRANSCRIBE_SAMPLES
+        and total_audio_sec >= _AUTO_MIN_TRANSCRIBE_AUDIO_SEC
+        and measured_rtf is not None
+    )
+    raw_rtf = (
+        measured_rtf
+        if measured_rtf is not None
+        else _BASELINE_RTF_BY_DEVICE[_device_family(runtime.device)]
+    )
+    safe_rtf = max(0.25, raw_rtf * _WAIT_RTF_SAFETY_MARGIN)
+
     if norm_mode == "fixed":
         if vram_limit_mib is not None:
             if not runtime.device.startswith("cuda"):
@@ -254,11 +319,7 @@ def resolve_tuning(
                     f"vram_limit_mib ({vram_limit_mib}) exceeds GPU total ({gpu_total_mib} MiB)"
                 )
         if wait_limit_sec is not None and wait_limit_sec > 0:
-            est_rtf = (
-                _estimate_measured_rtf(profile)
-                or _BASELINE_RTF_BY_DEVICE[_device_family(runtime.device)]
-            )
-            est_chunk_wall = chunk_sec / max(0.25, est_rtf)
+            est_chunk_wall = chunk_sec / safe_rtf
             if est_chunk_wall > wait_limit_sec:
                 warnings.append(
                     f"fixed chunk_target_sec={chunk_sec:.0f}s may exceed wait_limit_sec={wait_limit_sec:.0f}s "
@@ -268,90 +329,128 @@ def resolve_tuning(
         return ResolvedTuning(
             mode="fixed",
             source=eff_source,
+            preference=norm_pref,
+            strategy="custom",
             prefetch=prefetch,
             idle_unload_sec=idle_sec,
             chunk_target_sec=chunk_sec,
+            vocal_cache_enabled=bool(vocal_cache_enabled),
             vram_limit_mib=vram_limit_mib,
             wait_limit_sec=wait_limit_sec,
             locked_fields=frozenset(locked),
             warnings=tuple(warnings),
         )
 
-    used_measured = False
-    last_good = profile.get("last_good") if isinstance(profile, dict) else None
     degraded = bool(profile.get("degraded")) if isinstance(profile, dict) else False
-
-    if isinstance(last_good, dict):
-        if "idle_unload_sec" not in locked and isinstance(
-            last_good.get("idle_unload_sec"), (int, float)
-        ):
-            idle_sec = max(30.0, min(600.0, float(last_good["idle_unload_sec"])))
-            used_measured = True
-        if "prefetch" not in locked and isinstance(last_good.get("prefetch"), bool):
-            prefetch = bool(last_good["prefetch"])
-            used_measured = True
-        if "chunk_target_sec" not in locked and isinstance(
-            last_good.get("chunk_target_sec"), (int, float)
-        ):
-            # Never enlarge chunk_target_sec automatically beyond the device baseline.
-            chunk_sec = max(60.0, min(baseline_chunk, float(last_good["chunk_target_sec"])))
-            used_measured = True
-    elif runtime.device.startswith("cuda") and not degraded:
-        # Conservative initial heuristics when no measured samples exist yet.
+    degraded_chunk_cap = (
+        float(profile["degraded_chunk_cap_sec"])
         if (
-            "idle_unload_sec" not in locked
-            and gpu_total_mib is not None
-            and gpu_total_mib >= 12000
-            and (gpu_free_mib is None or gpu_free_mib >= 4096)
-        ):
-            idle_sec = max(idle_sec, 300.0)
-
-    # Bounded mode constraints (also respected if limits were explicitly set in auto mode).
-    effective_vram_limit = vram_limit_mib
-    if norm_mode == "bounded" or effective_vram_limit is not None:
-        if effective_vram_limit is not None:
-            if not runtime.device.startswith("cuda"):
-                warnings.append("vram_limit_mib ignored on non-CUDA device")
-            else:
-                tight_vram = effective_vram_limit < 6144 or (
-                    gpu_free_mib is not None and gpu_free_mib < min(4096, effective_vram_limit)
-                )
-                if tight_vram:
-                    if "prefetch" not in locked:
-                        prefetch = False
-                    if "idle_unload_sec" not in locked:
-                        idle_sec = min(idle_sec, 60.0)
-
-    if (
-        (norm_mode == "bounded" or wait_limit_sec is not None)
-        and wait_limit_sec is not None
-        and wait_limit_sec > 0
-    ):
-        est_rtf = (
-            _estimate_measured_rtf(profile)
-            or _BASELINE_RTF_BY_DEVICE[_device_family(runtime.device)]
+            isinstance(profile, dict)
+            and isinstance(profile.get("degraded_chunk_cap_sec"), (int, float))
         )
-        bounded_chunk = max(60.0, min(baseline_chunk, round(wait_limit_sec * est_rtf, 1)))
-        if "chunk_target_sec" not in locked and bounded_chunk < chunk_sec:
-            chunk_sec = bounded_chunk
-        elif "chunk_target_sec" in locked and chunk_sec > bounded_chunk:
-            warnings.append(
-                f"locked chunk_target_sec={chunk_sec:.0f}s exceeds wait_limit_sec={wait_limit_sec:.0f}s target ({bounded_chunk:.0f}s)"
-            )
+        else None
+    )
+    last_good = profile.get("last_good") if isinstance(profile, dict) else None
 
-    if degraded:
+    tight_vram = False
+    if vram_limit_mib is not None and not runtime.device.startswith("cuda"):
+        warnings.append("vram_limit_mib ignored on non-CUDA device")
+    elif runtime.device.startswith("cuda"):
+        free_floor = (
+            min(4096, vram_limit_mib)
+            if vram_limit_mib is not None
+            else _DEFAULT_FREE_VRAM_FLOOR_MIB
+        )
+        if (vram_limit_mib is not None and vram_limit_mib < 6144) or (
+            gpu_free_mib is not None and gpu_free_mib < free_floor
+        ):
+            tight_vram = True
+
+    used_measured = False
+    verified_hw = _is_verified_rtx5060_laptop_moss_bf16(
+        runtime=runtime,
+        gpu_snapshot=gpu_snapshot,
+        engine_id=engine_id,
+    )
+    eligible_auto = bool((verified_hw or has_enough_samples) and not degraded and not tight_vram)
+
+    if "chunk_target_sec" in locked:
+        strategy = "custom"
+        if "prefetch" not in locked and norm_pref in {"batch", "interactive"}:
+            prefetch = True
+    elif norm_pref == "batch":
+        chunk_sec = min(baseline_chunk, _BATCH_CHUNK_SEC)
+        if "prefetch" not in locked:
+            prefetch = True
+        strategy = "batch"
+    elif norm_pref == "interactive":
+        chunk_sec = min(baseline_chunk, _INTERACTIVE_CHUNK_SEC)
+        if "prefetch" not in locked:
+            prefetch = True
+        strategy = "interactive"
+    elif eligible_auto:
+        chunk_sec = min(baseline_chunk, _BATCH_CHUNK_SEC)
+        if "prefetch" not in locked:
+            prefetch = True
+        strategy = "batch"
+        if has_enough_samples:
+            used_measured = True
+    else:
+        chunk_sec = baseline_chunk
+        if "prefetch" not in locked:
+            prefetch = False
+        strategy = "baseline"
+
+    # Apply wait_limit_sec budget downward only (never enlarges chunk_target_sec).
+    if wait_limit_sec is not None and wait_limit_sec > 0:
+        if has_enough_samples:
+            used_measured = True
+        max_chunk_for_wait = max(
+            _MIN_WAIT_CHUNK_SEC,
+            min(baseline_chunk, round(wait_limit_sec * safe_rtf, 1)),
+        )
+        if "chunk_target_sec" in locked:
+            if chunk_sec > max_chunk_for_wait:
+                warnings.append(
+                    f"locked chunk_target_sec={chunk_sec:.0f}s exceeds wait_limit_sec={wait_limit_sec:.0f}s target ({max_chunk_for_wait:.0f}s)"
+                )
+        elif max_chunk_for_wait < chunk_sec:
+            if max_chunk_for_wait < _INTERACTIVE_CHUNK_SEC:
+                chunk_sec = max_chunk_for_wait
+                strategy = "interactive"
+            elif max_chunk_for_wait < _BATCH_CHUNK_SEC:
+                chunk_sec = min(baseline_chunk, _INTERACTIVE_CHUNK_SEC)
+                strategy = "interactive"
+            else:
+                chunk_sec = max_chunk_for_wait
+
+    # Tight VRAM or recent OOM/VRAM-breach degradation always takes precedence over unlocked settings.
+    if tight_vram or degraded:
         if "prefetch" not in locked:
             prefetch = False
         if "idle_unload_sec" not in locked:
             idle_sec = min(idle_sec, 60.0)
+    if degraded and "chunk_target_sec" not in locked:
+        cap = degraded_chunk_cap
+        if isinstance(last_good, dict) and isinstance(
+            last_good.get("chunk_target_sec"), (int, float)
+        ):
+            lg_chunk = float(last_good["chunk_target_sec"])
+            cap = min(cap, lg_chunk) if cap is not None else lg_chunk
+        if cap is not None:
+            chunk_sec = max(_MIN_WAIT_CHUNK_SEC, min(chunk_sec, cap))
+            used_measured = True
 
     eff_source = _highest_source(sources, used_measured=used_measured)
     return ResolvedTuning(
         mode=norm_mode,
         source=eff_source,
+        preference=norm_pref,
+        strategy=strategy,
         prefetch=prefetch,
         idle_unload_sec=idle_sec,
         chunk_target_sec=chunk_sec,
+        vocal_cache_enabled=bool(vocal_cache_enabled),
         vram_limit_mib=vram_limit_mib,
         wait_limit_sec=wait_limit_sec,
         locked_fields=frozenset(locked),
@@ -416,6 +515,7 @@ def record_job_outcome(
                 int(jt_stats.get("peak_vram_mib") or 0), int(peak_vram_mib)
             )
         profile["degraded"] = False
+        profile.pop("degraded_chunk_cap_sec", None)
         profile["last_good"] = {
             "prefetch": tuning.prefetch,
             "idle_unload_sec": tuning.idle_unload_sec,
@@ -434,11 +534,11 @@ def record_job_outcome(
                 int(jt_stats.get("peak_vram_mib") or 0), int(peak_vram_mib)
             )
         profile["degraded"] = True
-        profile["updated_at"] = round(time.time(), 2)
-        if store is not None and fingerprint_key:
-            store.save_profile(fingerprint_key, profile)
 
         if tuning.mode == "fixed":
+            profile["updated_at"] = round(time.time(), 2)
+            if store is not None and fingerprint_key:
+                store.save_profile(fingerprint_key, profile)
             return tuning, True
 
         last_good = profile.get("last_good") if isinstance(profile.get("last_good"), dict) else None
@@ -454,12 +554,20 @@ def record_job_outcome(
                 new_chunk = min(tuning.chunk_target_sec, float(last_good["chunk_target_sec"]))
             if oom:
                 new_chunk = max(120.0, round(new_chunk * 0.75, 1))
+            profile["degraded_chunk_cap_sec"] = new_chunk
+        profile["updated_at"] = round(time.time(), 2)
+        if store is not None and fingerprint_key:
+            store.save_profile(fingerprint_key, profile)
+
         updated = ResolvedTuning(
             mode=tuning.mode,
             source=tuning.source,
+            preference=tuning.preference,
+            strategy=tuning.strategy,
             prefetch=new_prefetch,
             idle_unload_sec=new_idle,
             chunk_target_sec=new_chunk,
+            vocal_cache_enabled=tuning.vocal_cache_enabled,
             vram_limit_mib=tuning.vram_limit_mib,
             wait_limit_sec=tuning.wait_limit_sec,
             locked_fields=tuning.locked_fields,

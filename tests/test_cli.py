@@ -323,6 +323,7 @@ def test_cli_worker_v2_flags_and_426_exit_code(monkeypatch, capsys) -> None:
 def test_cli_tuning_options_and_source_precedence(monkeypatch, tmp_path: Path) -> None:
     for key in (
         "WILDSTRING_TUNING_MODE",
+        "WILDSTRING_TUNING_PREFERENCE",
         "WILDSTRING_VRAM_LIMIT_MIB",
         "WILDSTRING_WAIT_LIMIT_SEC",
         "WILDSTRING_WORKER_PREFETCH",
@@ -337,8 +338,10 @@ def test_cli_tuning_options_and_source_precedence(monkeypatch, tmp_path: Path) -
         "\n".join(
             [
                 "WILDSTRING_TUNING_MODE=bounded",
-                "WILDSTRING_WAIT_LIMIT_SEC=45",
+                "WILDSTRING_TUNING_PREFERENCE=interactive",
+                "WILDSTRING_WAIT_LIMIT_SEC=60",
                 "WILDSTRING_VRAM_LIMIT_MIB=4096",
+                "WILDSTRING_WORKER_PREFETCH=1",
             ]
         )
         + "\n",
@@ -355,17 +358,21 @@ def test_cli_tuning_options_and_source_precedence(monkeypatch, tmp_path: Path) -
         "tok",
         "--chunk-sec",
         "300",
+        "--no-prefetch",
     ]
     sources = cli._resolve_tuning_field_sources(raw_argv, pre_env, loaded)
     assert sources["chunk_target_sec"] == "cli"
+    assert sources["prefetch"] == "cli"
     assert sources["vram_limit_mib"] == "env"
     assert sources["tuning_mode"] == "file"
+    assert sources["tuning_preference"] == "file"
     assert sources["wait_limit_sec"] == "file"
-    assert sources["prefetch"] == "default"
     assert sources["idle_unload_sec"] == "default"
 
     args = cli.build_parser().parse_args(raw_argv)
     assert args.tuning_mode == "bounded"
+    assert args.tuning_preference == "interactive"
+    assert args.prefetch is False
     assert args.vram_limit_mib == 6144
-    assert args.wait_limit_sec == 45.0
+    assert args.wait_limit_sec == 60.0
     assert args.chunk_sec == 300.0

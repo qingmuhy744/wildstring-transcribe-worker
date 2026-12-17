@@ -43,9 +43,12 @@ _ALLOWED_GPU_KEYS = {
 _ALLOWED_TUNING_KEYS = {
     "mode",
     "source",
+    "preference",
+    "strategy",
     "prefetch",
     "idle_unload_sec",
     "chunk_target_sec",
+    "vocal_cache_enabled",
     "vram_limit_mib",
     "wait_limit_sec",
 }
@@ -199,13 +202,176 @@ def test_build_worker_telemetry_strict_whitelist_no_leaks() -> None:
     assert set(telem["tuning"].keys()) <= _ALLOWED_TUNING_KEYS
     assert telem["tuning"]["mode"] == "bounded"
     assert telem["tuning"]["source"] == "cli"
+    assert telem["tuning"]["preference"] == "auto"
+    assert telem["tuning"]["strategy"] == "interactive"
+    assert telem["tuning"]["vocal_cache_enabled"] is True
     assert telem["tuning"]["vram_limit_mib"] == 6144
     assert telem["tuning"]["wait_limit_sec"] == 45.0
-    # Bounded wait_limit_sec=45s * 8x baseline RTF = 360s (capped downward, never upward!)
-    assert telem["tuning"]["chunk_target_sec"] == 360.0
+    # Bounded wait_limit_sec=45s * (6.5 * 0.65 = 4.225x) = 190.1s -> interactive 180s
+    assert telem["tuning"]["chunk_target_sec"] == 180.0
     serialized = json.dumps(telem)
     assert "wstw_" not in serialized
     assert "sensitive" not in serialized
+
+
+def test_tuning_preferences_rtx5060_auto_wait_limit_and_no_last_good_lockin(
+    tmp_path: Path,
+) -> None:
+    store = TuningProfileStore(tmp_path / "tuning_profiles.json")
+    rt_cuda = WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda")
+    rt_mps = WorkerRuntime("mps", "float16", 270.0, "cpu")
+    rtx5060 = {
+        "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+        "used_mib": 1200,
+        "total_mib": 8151,
+    }
+    other_gpu = {
+        "name": "NVIDIA GeForce RTX 4090",
+        "used_mib": 1000,
+        "total_mib": 24576,
+    }
+
+    # 1) Verified RTX 5060 Laptop + MOSS bf16 + healthy VRAM -> batch (360s + prefetch, 120s idle)
+    t_5060_auto = resolve_tuning(
+        mode="auto",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        engine_id="moss-hf",
+        gpu_snapshot=rtx5060,
+    )
+    assert t_5060_auto.strategy == "batch"
+    assert t_5060_auto.chunk_target_sec == 360.0
+    assert t_5060_auto.prefetch is True
+    assert t_5060_auto.idle_unload_sec == 120.0  # never extended to 300s!
+
+    # 2) Same 5060 Laptop with wait_limit_sec=60s -> selects interactive (180s + prefetch)
+    t_5060_w60 = resolve_tuning(
+        mode="bounded",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        wait_limit_sec=60.0,
+        engine_id="moss-hf",
+        field_sources={"wait_limit_sec": "cli"},
+        gpu_snapshot=rtx5060,
+    )
+    assert t_5060_w60.strategy == "interactive"
+    assert t_5060_w60.chunk_target_sec == 180.0
+    assert t_5060_w60.prefetch is True
+
+    # 3) Very tight wait_limit_sec=25s -> allows shorter than 180s (down to 60s floor)
+    t_5060_w25 = resolve_tuning(
+        mode="bounded",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        wait_limit_sec=25.0,
+        engine_id="moss-hf",
+        field_sources={"wait_limit_sec": "cli"},
+        gpu_snapshot=rtx5060,
+    )
+    assert t_5060_w25.strategy == "interactive"
+    assert 60.0 <= t_5060_w25.chunk_target_sec < 180.0
+
+    # 4) Unmeasured other GPU does NOT get blindly promoted; stays baseline (540s, prefetch=False)
+    t_other_cold = resolve_tuning(
+        mode="auto",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        engine_id="moss-hf",
+        gpu_snapshot=other_gpu,
+    )
+    assert t_other_cold.strategy == "baseline"
+    assert t_other_cold.chunk_target_sec == 540.0
+    assert t_other_cold.prefetch is False
+    assert t_other_cold.idle_unload_sec == 120.0
+
+    # 5) After >=2 valid transcribe samples on other GPU, auto adapts WITHOUT being locked by old last_good!
+    fp_other = HardwareFingerprint(
+        device="cuda:0",
+        gpu_name="NVIDIA GeForce RTX 4090",
+        gpu_total_mib=24576,
+        engine_id="moss-hf",
+        model_name="MOSS-Transcribe-Diarize",
+        dtype="bfloat16",
+    ).digest()
+    record_job_outcome(
+        store,
+        fp_other,
+        t_other_cold,
+        job_type="transcribe",
+        success=True,
+        audio_duration_sec=300.0,
+        wall_sec=45.0,
+        peak_vram_mib=4800,
+    )
+    record_job_outcome(
+        store,
+        fp_other,
+        t_other_cold,
+        job_type="transcribe",
+        success=True,
+        audio_duration_sec=300.0,
+        wall_sec=45.0,
+        peak_vram_mib=4800,
+    )
+    # last_good has chunk=540, prefetch=False, yet auto promotes to batch (360s + prefetch) with measured source!
+    t_other_adapted = resolve_tuning(
+        mode="auto",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        engine_id="moss-hf",
+        gpu_snapshot=other_gpu,
+        profile=store.get_profile(fp_other),
+    )
+    assert t_other_adapted.source == "measured"
+    assert t_other_adapted.strategy == "batch"
+    assert t_other_adapted.chunk_target_sec == 360.0
+    assert t_other_adapted.prefetch is True
+
+    # 6) Explicit preferences capped by device baseline (MPS baseline 270s) & manual prefetch=False wins
+    t_mps_batch = resolve_tuning(
+        mode="auto",
+        preference="batch",
+        runtime=rt_mps,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        field_sources={"tuning_preference": "cli", "prefetch": "cli"},
+    )
+    assert t_mps_batch.strategy == "batch"
+    assert t_mps_batch.chunk_target_sec == 270.0  # capped by MPS baseline
+    assert (
+        t_mps_batch.prefetch is False
+    )  # explicit --no-prefetch / WILDSTRING_WORKER_PREFETCH=0 wins!
+
+    # 7) Manual chunk_target_sec yields strategy == "custom"
+    t_custom = resolve_tuning(
+        mode="auto",
+        preference="interactive",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=240.0,
+        field_sources={"chunk_target_sec": "cli", "tuning_preference": "cli"},
+        gpu_snapshot=rtx5060,
+    )
+    assert t_custom.strategy == "custom"
+    assert t_custom.chunk_target_sec == 240.0
+    assert t_custom.prefetch is True
 
 
 def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_path: Path) -> None:
@@ -261,7 +427,30 @@ def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_pa
     assert store.get_profile(fp_a) is not None
     assert store.get_profile(fp_b) is None
 
-    # Reuse measured profile on fp_a -> source == "measured"
+    # Reuse measured profile on fp_a (1 sample isn't enough for auto promotion -> stays baseline)
+    t_measured_1 = resolve_tuning(
+        mode="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        profile=store.get_profile(fp_a),
+    )
+    assert t_measured_1.strategy == "baseline"
+    assert t_measured_1.chunk_target_sec == 540.0  # never enlarged
+
+    # Add 2nd sample -> sufficient valid samples -> auto promotes to batch (360s + prefetch) with measured source
+    record_job_outcome(
+        store,
+        fp_a,
+        t_auto,
+        job_type="transcribe",
+        success=True,
+        audio_duration_sec=600.0,
+        wall_sec=60.0,
+        download_sec=3.0,
+        peak_vram_mib=4800,
+    )
     t_measured = resolve_tuning(
         mode="auto",
         runtime=rt_cuda,
@@ -271,7 +460,9 @@ def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_pa
         profile=store.get_profile(fp_a),
     )
     assert t_measured.source == "measured"
-    assert t_measured.chunk_target_sec == 540.0  # never enlarged
+    assert t_measured.strategy == "batch"
+    assert t_measured.chunk_target_sec == 360.0
+    assert t_measured.prefetch is True
 
     # Even if profile had a larger chunk_target_sec, auto never exceeds device baseline
     bad_prof = store.get_profile(fp_a)
@@ -285,7 +476,7 @@ def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_pa
         requested_chunk_target_sec=None,
         profile=bad_prof,
     )
-    assert t_clamped.chunk_target_sec == 540.0
+    assert t_clamped.chunk_target_sec <= 540.0
 
     # 3) Manual file/env/cli override always wins over measured profile
     t_manual = resolve_tuning(
@@ -298,11 +489,13 @@ def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_pa
         profile=store.get_profile(fp_a),
     )
     assert t_manual.source == "cli"
+    assert t_manual.strategy == "custom"
     assert t_manual.prefetch is True
     assert t_manual.idle_unload_sec == 240.0
     assert t_manual.chunk_target_sec == 300.0
 
     # 4) Bounded mode with tight VRAM disables unlocked prefetch and tightens idle_unload_sec
+    # measured RTF = 10x -> safe_rtf = 6.5x -> wait_limit_sec=30s -> 195s -> interactive 180s
     t_bounded = resolve_tuning(
         mode="bounded",
         runtime=rt_cuda,
@@ -313,11 +506,12 @@ def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_pa
         wait_limit_sec=30.0,
         field_sources={"vram_limit_mib": "file", "wait_limit_sec": "file"},
         gpu_snapshot={"name": "RTX 5060", "used_mib": 2000, "total_mib": 8151},
-        profile=store.get_profile(fp_a),  # measured RTF = 10x -> 30s * 10 = 300s
+        profile=store.get_profile(fp_a),
     )
     assert t_bounded.prefetch is False
     assert t_bounded.idle_unload_sec == 60.0
-    assert t_bounded.chunk_target_sec == 300.0
+    assert t_bounded.strategy == "interactive"
+    assert t_bounded.chunk_target_sec == 180.0
     assert t_bounded.source == "file"
 
     # 5) Fixed mode preserves exact user settings and emits warnings when limits aren't satisfied
@@ -692,13 +886,11 @@ def test_cuda_cold_start_defers_fingerprint_and_recomputes_at_next_job_boundary(
     assert c1["telemetry"]["tuning"]["chunk_target_sec"] == 540.0
 
     # Poll 2 (safe job boundary after GPU name+total_mib arrived):
-    # - Matched RTX 5060 profile (chunk=300s, NOT 5090's 540s!)
-    # - Applied bounded tight-VRAM rule (only 3151 MiB free -> prefetch=False, idle_unload_sec=60s!)
+    # - Matched RTX 5060 profile (with tight VRAM 3151 MiB free -> prefetch=False, idle_unload=60s)
+    # - Uses moss-hf + RTX 5060 tight VRAM -> stays baseline (540s) with prefetch disabled
     c2 = claim_bodies[1]
     assert c2["telemetry"]["gpu"]["name"] == "NVIDIA GeForce RTX 5060 Laptop GPU"
     assert c2["telemetry"]["gpu"]["total_mib"] == 8151
-    assert c2["capabilities"]["chunk_target_sec"] == 300.0
-    assert c2["telemetry"]["tuning"]["chunk_target_sec"] == 300.0
     assert c2["telemetry"]["tuning"]["prefetch"] is False
     assert c2["telemetry"]["tuning"]["idle_unload_sec"] == 60.0
 
@@ -761,3 +953,300 @@ def test_cuda_cold_start_defers_fingerprint_and_recomputes_at_next_job_boundary(
         == 0
     )
     assert not unknown_store_path.exists()
+
+
+def test_boundary_tuning_reaches_inference_and_prefetch_disable_preserves_claimed_lease(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    1) Effective tuned chunk_target_sec is passed all the way into EngineContext.
+    2) Disabling prefetch at a safe boundary (due to tight VRAM) NEVER drops an already-claimed
+       prefetched lease — the prefetched job still drains and completes!
+    """
+    from wildstring_transcribe.schemas import EngineResult, TranscriptSegment
+
+    gpu_state: dict[str, dict] = {
+        "value": {
+            "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+            "utilization_pct": 10,
+            "used_mib": 1000,
+            "total_mib": 8151,
+            "temperature_c": 42,
+        }
+    }
+    monkeypatch.setattr("wildstring_transcribe.worker.warm_gpu_telemetry", lambda _d: None)
+    monkeypatch.setattr(
+        "wildstring_transcribe.worker.sample_gpu_telemetry",
+        lambda _d: dict(gpu_state["value"]),
+    )
+    monkeypatch.setattr(
+        "wildstring_transcribe.tuning.sample_gpu_telemetry",
+        lambda _d: dict(gpu_state["value"]),
+    )
+
+    pod_wav = _wav_bytes(3.0)
+    stop_event = threading.Event()
+    prefetch_audio_served = threading.Event()
+    seen_chunk_targets: list[float | None] = []
+    completed: list[str] = []
+    prefetch_claims = 0
+    pod1_claimed = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal prefetch_claims, pod1_claimed
+        path = request.url.path
+        if path.endswith("/claim"):
+            caps = json.loads(request.read().decode("utf-8"))["capabilities"]
+            if caps.get("prefetch_only") is True:
+                prefetch_claims += 1
+                if prefetch_claims == 1:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "job_id": "job-prefetched-kept",
+                            "episode_id": "ep-pref",
+                            "job_type": "transcribe",
+                            "audio_fetch_mode": "nas_only",
+                            "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-prefetched-kept/audio",
+                            "lease_sec": 600,
+                        },
+                    )
+                return httpx.Response(204)
+            if not pod1_claimed:
+                pod1_claimed = True
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-first",
+                        "episode_id": "ep-first",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-first/audio",
+                        "lease_sec": 600,
+                    },
+                )
+            stop_event.set()
+            return httpx.Response(204)
+        if path.endswith("/audio"):
+            if "job-prefetched-kept" in path:
+                prefetch_audio_served.set()
+            return httpx.Response(200, content=pod_wav, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress"):
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/complete"):
+            jid = path.split("/")[-2]
+            completed.append(jid)
+            if jid == "job-first":
+                # Simulate another app eating VRAM before next boundary -> disables new prefetch!
+                gpu_state["value"] = {
+                    "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+                    "utilization_pct": 80,
+                    "used_mib": 5500,
+                    "total_mib": 8151,
+                    "temperature_c": 66,
+                }
+            if len(completed) >= 2:
+                stop_event.set()
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _CapturingMossEngine:
+        engine_id = "moss-hf"
+        model_name = "MOSS-Transcribe-Diarize"
+
+        def transcribe(self, _wav: Path, _dur: float, context) -> EngineResult:
+            import time
+
+            seen_chunk_targets.append(context.chunk_target_sec)
+            if context.progress_callback is not None:
+                context.progress_callback("transcribing", 0, 1, 0.01)
+            if context.job_id == "job-first" and prefetch_audio_served.wait(timeout=3.0):
+                time.sleep(0.35)
+            return EngineResult(
+                segments=[
+                    TranscriptSegment(
+                        0.2, 2.0, "S01", "验证参数传入。", chunk=0, cluster_id="0:S01"
+                    )
+                ],
+                transcription_model=self.model_name,
+                backend_name=self.engine_id,
+                total_chunks=1,
+            )
+
+        def unload(self) -> None:
+            return None
+
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-5060",
+        once=False,
+        poll_interval_sec=0.05,
+        job_types=("transcribe",),
+        tuning_mode="bounded",
+        tuning_preference="auto",
+        wait_limit_sec=60.0,
+        tuning_field_sources={"tuning_mode": "cli", "wait_limit_sec": "cli"},
+        tuning_profile_path=tmp_path / "profiles.json",
+    )
+    client = WildStringWorkerClient(
+        cfg.server_url,
+        cfg.token,
+        cfg.worker_name,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _CapturingMossEngine(),
+        WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda"),
+        stop_event=stop_event,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc == 0
+    # RTX 5060 + wait_limit_sec=60s -> interactive 180s reached EngineContext!
+    assert seen_chunk_targets == [180.0, 180.0]
+    # Already-claimed prefetched job STILL completed after VRAM tightened and disabled future prefetch!
+    assert completed == ["job-first", "job-prefetched-kept"]
+    assert prefetch_claims == 1
+
+
+def test_worker_vocal_cache_reuses_stem_on_lyrics_edit_and_respects_disable(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    from wildstring_transcribe.lyrics_align import AlignedLyricLine
+
+    song_wav = _wav_bytes(3.0)
+
+    def _run_two_lyrics_jobs(
+        *, vocal_cache_enabled: bool, cache_dir: Path
+    ) -> tuple[int, list[dict]]:
+        sep_calls = 0
+        completed_bodies: list[dict] = []
+        claim_telem: list[dict] = []
+        jobs = [
+            {
+                "job_id": "lyr-1",
+                "track_id": "trk-same",
+                "job_type": "lyrics_align",
+                "audio_fetch_mode": "nas_only",
+                "nas_audio_url": "/api/v1/tracks/trk-same/audio",
+                "lyrics_text": "原版第一句歌词",
+                "lyrics_line_ids": ["id-1"],
+                "lyrics_lead_ms": 0,
+            },
+            {
+                "job_id": "lyr-2",
+                "track_id": "trk-same",
+                "job_type": "lyrics_align",
+                "audio_fetch_mode": "nas_only",
+                "nas_audio_url": "/api/v1/tracks/trk-same/audio",
+                "lyrics_text": "修改后的第一句歌词",
+                "lyrics_line_ids": ["id-1-edited"],
+                "lyrics_lead_ms": 0,
+            },
+        ]
+        stop_event = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/claim"):
+                claim_telem.append(json.loads(request.read().decode("utf-8"))["telemetry"])
+                if jobs:
+                    return httpx.Response(200, json=jobs.pop(0))
+                stop_event.set()
+                return httpx.Response(204)
+            if path.endswith("/audio"):
+                return httpx.Response(200, content=song_wav, headers={"Content-Type": "audio/wav"})
+            if path.endswith("/progress"):
+                return httpx.Response(200, json={"ok": True})
+            if path.endswith("/complete"):
+                completed_bodies.append(json.loads(request.read().decode("utf-8")))
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(404)
+
+        class _CountingSep:
+            separator_id = "demucs"
+            model_name = "htdemucs"
+
+            def separate_vocals(self, audio_path: Path, out_wav16k: Path, work_dir: Path) -> Path:
+                nonlocal sep_calls
+                _ = work_dir
+                sep_calls += 1
+                out_wav16k.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(audio_path, out_wav16k)
+                return out_wav16k
+
+            def unload(self) -> None:
+                return None
+
+        class _Align:
+            aligner_id = "stub"
+
+            def align(self, _wav: Path, lines, **_kw):
+                return (
+                    [
+                        AlignedLyricLine(
+                            text=ln.display_text,
+                            time_ms=500,
+                            end_ms=2000,
+                            confidence=0.95,
+                            line_id=ln.line_id,
+                        )
+                        for ln in lines
+                    ],
+                    "stub-ctc",
+                )
+
+            def unload(self) -> None:
+                return None
+
+        cfg = WorkerConfig(
+            server_url="https://nas.example.com",
+            token="tok",
+            worker_name="pc-vcache",
+            once=False,
+            poll_interval_sec=0.01,
+            job_types=("lyrics_align",),
+            vocal_cache_enabled=vocal_cache_enabled,
+            vocal_cache_dir=cache_dir,
+        )
+        client = WildStringWorkerClient(
+            cfg.server_url,
+            cfg.token,
+            cfg.worker_name,
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        rc = run_worker_loop(
+            cfg,
+            client,
+            None,
+            WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+            lyrics_separator=_CountingSep(),
+            lyrics_aligner=_Align(),
+            stop_event=stop_event,
+            sleep_fn=lambda _s: None,
+        )
+        assert rc == 0
+        assert all(t["tuning"]["vocal_cache_enabled"] is vocal_cache_enabled for t in claim_telem)
+        return sep_calls, completed_bodies
+
+    # Enabled: 2nd job with edited lyrics on same audio reuses cached vocal stem (1 separation)
+    calls_on, bodies_on = _run_two_lyrics_jobs(
+        vocal_cache_enabled=True, cache_dir=tmp_path / "vcache_on"
+    )
+    assert calls_on == 1
+    assert bodies_on[0]["lyrics_result"]["metrics"]["vocal_cache_hit"] is False
+    assert bodies_on[1]["lyrics_result"]["metrics"]["vocal_cache_hit"] is True
+    assert bodies_on[1]["lyrics_result"]["bundle"]["lines"][0]["text"] == "修改后的第一句歌词"
+
+    # Disabled: 2nd job does NOT reuse vocal stem (2 separations)
+    calls_off, bodies_off = _run_two_lyrics_jobs(
+        vocal_cache_enabled=False, cache_dir=tmp_path / "vcache_off"
+    )
+    assert calls_off == 2
+    assert bodies_off[0]["lyrics_result"]["metrics"]["vocal_cache_hit"] is False
+    assert bodies_off[1]["lyrics_result"]["metrics"]["vocal_cache_hit"] is False

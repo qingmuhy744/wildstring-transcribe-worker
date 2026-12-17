@@ -79,9 +79,12 @@ Request:
     "tuning": {
       "mode": "auto",
       "source": "default",
-      "prefetch": false,
+      "preference": "auto",
+      "strategy": "batch",
+      "prefetch": true,
       "idle_unload_sec": 120.0,
-      "chunk_target_sec": 540.0
+      "chunk_target_sec": 360.0,
+      "vocal_cache_enabled": true
     }
   }
 }
@@ -92,7 +95,7 @@ Top-level `telemetry` whitelist (optional on both `/claim` and `/progress`, NEVE
 - `models_loaded`: `bool`
 - `active_job_id`: `str | null` (the node's currently active foreground primary job; lease/prefetch/suspended ownership is derived server-side).
 - `version`: `str`
-- `tuning`: `{mode: "auto"|"bounded"|"fixed", source: "default"|"file"|"env"|"cli"|"measured", prefetch: bool, idle_unload_sec: number, chunk_target_sec: number, vram_limit_mib?: int, wait_limit_sec?: number}`.
+- `tuning`: `{mode: "auto"|"bounded"|"fixed", source: "default"|"file"|"env"|"cli"|"measured", preference: "auto"|"batch"|"interactive", strategy: "baseline"|"batch"|"interactive"|"custom", prefetch: bool, idle_unload_sec: number, chunk_target_sec: number, vocal_cache_enabled: bool, vram_limit_mib?: int, wait_limit_sec?: number}`.
 - Hardware sampling is strictly **non-blocking** on `/claim` and `/progress` critical paths: it reuses an in-memory cache (`5s` TTL, `30s` max serve window while a single coalesced background daemon thread refreshes with a `4s` subprocess timeout), omits `gpu` if no fresh sample is ready yet, never proactively imports `torch` or initializes a CUDA context, and works without enabling the local HTTP status server (`status_port = 0`). Logs, URLs, credentials, file paths, lyrics, and history are **never** included.
 
 Scheduling capability flags in `capabilities`:
@@ -172,11 +175,14 @@ Request:
     "tuning": {
       "mode": "bounded",
       "source": "env",
-      "prefetch": false,
+      "preference": "auto",
+      "strategy": "interactive",
+      "prefetch": true,
       "idle_unload_sec": 120.0,
-      "chunk_target_sec": 360.0,
+      "chunk_target_sec": 180.0,
+      "vocal_cache_enabled": true,
       "vram_limit_mib": 6144,
-      "wait_limit_sec": 45.0
+      "wait_limit_sec": 60.0
     }
   }
 }
