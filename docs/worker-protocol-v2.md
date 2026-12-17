@@ -10,7 +10,7 @@ This document defines the HTTP pull contract between stateless compute nodes (`w
 
 - **Worker (Compute Node: Linux/Windows CUDA, macOS Apple Silicon MPS, remote vLLM, or standalone NAS lightweight CPU container)**
   - Stateless; holds no database, no LLM API keys, and no user credentials.
-  - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v1 payload**.
+  - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v2 payload**.
   - Supports both full `transcribe` jobs (ASR + diarization + optional voiceprints) and lightweight `voiceprint_only` jobs (extracting cluster centroids and cue seeds over pre-transcribed `input_segments`, e.g. in a dedicated NAS worker container after cloud ASR).
   - Pulls queued jobs matching its advertised `capabilities`, downloads audio (direct RSS source with `audio_sha256` / duration DAI check first, compact/original NAS audio fallback), normalizes to 16 kHz mono WAV, runs the selected pipeline, and submits standardized results with idempotent retries.
 - **WildString Server (NAS)**
@@ -67,8 +67,9 @@ Request:
 
 Scheduling capability flags in `capabilities`:
 - `after_chunk: true`: advertised **only** when the node supports both `transcribe` and `lyrics_align` with chunk checkpointing enabled (disabled via `--no-after-chunk`).
-- `priority_only: true` + `job_types: ["lyrics_align"]`: temporary override sent at a safe podcast chunk boundary when `progress` returned `priority_pending: true` (or before starting a prefetched background podcast). Claims at most one priority song; `204` resumes immediately.
-- `prefetch_only: true` + `job_types: ["transcribe"]`: optional bounded 1-slot background prefetch (opt-in via `--prefetch` / `WILDSTRING_WORKER_PREFETCH=1`) that pre-downloads and normalizes the next podcast job while maintaining its own lease heartbeat.
+- `priority_only: true` + `job_types: ["lyrics_align"]`: temporary override sent **only** at a safe podcast chunk boundary when `progress` returned `priority_pending: true`. Claims at most one `after_chunk` priority song; `204` resumes immediately.
+- `before_prefetch: true` + `job_types: ["lyrics_align"]`: temporary override sent after the previous episode finishes and before switching into an already-prefetched background podcast (without overwriting resident node capabilities and without requiring `after_chunk`). Allows all matching song modes (`after_episode`, etc.) to run without starvation under continuous prefetch.
+- `prefetch_only: true` + `job_types: ["transcribe"]`: optional bounded 1-slot background prefetch (opt-in via `--prefetch` / `WILDSTRING_WORKER_PREFETCH=1`) that pre-downloads and normalizes the next podcast job while maintaining its own lease heartbeat. Before launching inference on a prefetched job, the worker sends a `progress` check to confirm the lease is still active and discards cancelled/revoked jobs without running inference.
 
 A standalone lightweight NAS voiceprint container advertises `"job_types": ["voiceprint_only"]`, `"engines": []`, and `"voiceprint_backends": ["campplus-onnx"]`, so the server never dispatches heavy ASR jobs to it.
 

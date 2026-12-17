@@ -999,6 +999,8 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
     stop_event = threading.Event()
     prefetch_audio_served = threading.Event()
     order_completed: list[str] = []
+    before_prefetch_claims: list[dict] = []
+    progress_calls: list[tuple[str, str]] = []
     prefetch_claimed = False
     pod1_claimed = False
     song_served = False
@@ -1024,7 +1026,11 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
                         },
                     )
                 return httpx.Response(204)
-            if caps.get("priority_only") is True:
+            if caps.get("before_prefetch") is True:
+                before_prefetch_claims.append(caps)
+                assert caps["job_types"] == ["lyrics_align"]
+                assert "priority_only" not in caps
+                assert "after_chunk" not in caps
                 if not song_served:
                     song_served = True
                     return httpx.Response(
@@ -1041,6 +1047,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
                         },
                     )
                 return httpx.Response(204)
+            assert "priority_only" not in caps
             if not pod1_claimed:
                 pod1_claimed = True
                 return httpx.Response(
@@ -1062,6 +1069,9 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
                 prefetch_audio_served.set()
             return httpx.Response(200, content=content, headers={"Content-Type": "audio/wav"})
         if path.endswith("/progress"):
+            jid = path.split("/")[-2]
+            stage = json.loads(request.read().decode("utf-8"))["stage"]
+            progress_calls.append((jid, stage))
             return httpx.Response(200, json={"ok": True})
         if path.endswith("/complete"):
             jid = path.split("/")[-2]
@@ -1116,6 +1126,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
         once=False,
         poll_interval_sec=0.05,
         job_types=("transcribe", "lyrics_align"),
+        enable_after_chunk=False,
         enable_prefetch=True,
     )
     rc = run_worker_loop(
@@ -1130,8 +1141,116 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
     )
     assert rc == 0
     assert prefetch_claimed is True
-    # Priority song ran BEFORE the prefetched background podcast!
+    assert len(before_prefetch_claims) >= 2
+    # Pre-inference progress check confirmed the prefetched lease before transcribing
+    assert ("job-pod-prefetched", "chunking") in progress_calls
+    # Song ran via before_prefetch (even without after_chunk!) BEFORE prefetched podcast
     assert order_completed == ["job-pod-1", "job-prio-song", "job-pod-prefetched"]
+
+
+def test_prefetched_job_cancelled_before_inference_is_discarded() -> None:
+    pod_wav = _wav_bytes(3.0)
+    stop_event = threading.Event()
+    prefetch_audio_served = threading.Event()
+    completed: list[str] = []
+    failed: list[str] = []
+    transcribed_calls = 0
+    pod1_claimed = False
+    prefetch_claimed = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal pod1_claimed, prefetch_claimed
+        path = request.url.path
+        if path.endswith("/claim"):
+            caps = json.loads(request.read().decode("utf-8"))["capabilities"]
+            if caps.get("prefetch_only") is True:
+                if not prefetch_claimed:
+                    prefetch_claimed = True
+                    return httpx.Response(
+                        200,
+                        json={
+                            "job_id": "job-pod-cancelled",
+                            "episode_id": "ep-cancelled",
+                            "job_type": "transcribe",
+                            "audio_fetch_mode": "nas_only",
+                            "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-cancelled/audio",
+                            "lease_sec": 600,
+                        },
+                    )
+                return httpx.Response(204)
+            if not pod1_claimed:
+                pod1_claimed = True
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-pod-1",
+                        "episode_id": "ep-1",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-1/audio",
+                        "lease_sec": 600,
+                    },
+                )
+            stop_event.set()
+            return httpx.Response(204)
+        if path.endswith("/audio"):
+            if "job-pod-cancelled" in path:
+                prefetch_audio_served.set()
+            return httpx.Response(200, content=pod_wav, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress"):
+            jid = path.split("/")[-2]
+            if jid == "job-pod-cancelled":
+                return httpx.Response(409, text="job_cancelled")
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/complete"):
+            completed.append(path.split("/")[-2])
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/fail"):
+            failed.append(path.split("/")[-2])
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _CountingTranscriber(_StubTranscriber):
+        def transcribe_chunk(self, audio_path: Path, *, prompt: str, max_new_tokens: int):
+            nonlocal transcribed_calls
+            transcribed_calls += 1
+            import time
+
+            if prefetch_audio_served.wait(timeout=3.0):
+                time.sleep(0.35)
+            return super().transcribe_chunk(
+                audio_path, prompt=prompt, max_new_tokens=max_new_tokens
+            )
+
+    client = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-pref-cancel",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-pref-cancel",
+        once=False,
+        poll_interval_sec=0.05,
+        job_types=("transcribe",),
+        enable_prefetch=True,
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _CountingTranscriber(),
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+        stop_event=stop_event,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc == 0
+    assert prefetch_claimed is True
+    # Only job-pod-1 ran inference; cancelled prefetched job was discarded before inference!
+    assert transcribed_calls == 1
+    assert completed == ["job-pod-1"]
+    assert failed == []
 
 
 def test_lyrics_align_invalid_line_ids_fails_non_retryable() -> None:

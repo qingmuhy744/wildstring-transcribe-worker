@@ -1589,21 +1589,46 @@ def run_worker_loop(
             job: ClaimedJob | None = None
             if prefetcher is not None and prefetcher.has_ready():
                 if "lyrics_align" in effective_job_types and lyrics_aligner is not None:
-                    priority_caps = {
+                    before_prefetch_caps = {
                         **capabilities,
-                        "priority_only": True,
+                        "before_prefetch": True,
                         "job_types": ["lyrics_align"],
                     }
+                    before_prefetch_caps.pop("priority_only", None)
                     try:
-                        job = client.claim_job(priority_caps)
+                        job = client.claim_job(before_prefetch_caps)
                     except (WorkerAuthError, WorkerProtocolUpgradeError):
                         raise
                     except Exception as exc:
-                        LOGGER.debug("Priority check before prefetched job failed: %s", exc)
+                        LOGGER.debug("before_prefetch lyrics check failed: %s", exc)
                 if job is None:
-                    prefetched_item = prefetcher.pop_ready()
-                    if prefetched_item is not None:
-                        job = prefetched_item.job
+                    candidate = prefetcher.pop_ready()
+                    if candidate is not None:
+                        if candidate.heartbeat.fatal_error is not None:
+                            fatal = candidate.heartbeat.fatal_error
+                            candidate.cleanup()
+                            raise fatal
+                        try:
+                            client.report_progress(
+                                candidate.job.job_id,
+                                stage="chunking",
+                                chunk=0,
+                                total_chunks=0,
+                                elapsed_sec=candidate.download_sec + candidate.preprocess_sec,
+                            )
+                        except JobCancelledError as exc:
+                            LOGGER.info(
+                                "Discarding prefetched job %s before inference (%s)",
+                                candidate.job.job_id,
+                                exc,
+                            )
+                            candidate.cleanup()
+                        except (WorkerAuthError, WorkerProtocolUpgradeError):
+                            candidate.cleanup()
+                            raise
+                        else:
+                            prefetched_item = candidate
+                            job = candidate.job
             if job is None:
                 try:
                     job = client.claim_job(capabilities)

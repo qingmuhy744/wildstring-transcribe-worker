@@ -316,7 +316,7 @@ class PipelineMetrics:
 
 @dataclass(slots=True)
 class CompletePayload:
-    """Structured output returned locally or uploaded via Worker Protocol v1."""
+    """Structured output returned locally or uploaded via Worker Protocol v2."""
 
     protocol_version: int
     transcription_model: str | None
