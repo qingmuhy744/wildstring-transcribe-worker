@@ -41,7 +41,19 @@ from wildstring_transcribe.schemas import (
     JobCancelledError,
     PipelineMetrics,
 )
-from wildstring_transcribe.status_web import StatusWebServer, WorkerStatusTracker
+from wildstring_transcribe.status_web import (
+    StatusWebServer,
+    WorkerStatusTracker,
+    sample_gpu_telemetry,
+)
+from wildstring_transcribe.tuning import (
+    HardwareFingerprint,
+    ResolvedTuning,
+    TuningProfileStore,
+    build_worker_telemetry,
+    record_job_outcome,
+    resolve_tuning,
+)
 from wildstring_transcribe.voiceprint import VoiceprintBackend
 
 LOGGER = logging.getLogger(__name__)
@@ -135,6 +147,12 @@ class WorkerConfig:
     max_chunk_retries: int = 2
     vocal_cache_enabled: bool = True
     vocal_cache_dir: Path | None = None
+    tuning_mode: str = "auto"
+    vram_limit_mib: int | None = None
+    wait_limit_sec: float | None = None
+    tuning_field_sources: dict[str, str] | None = None
+    tuning_profile_path: Path | None = None
+    telemetry_enabled: bool = True
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int]:
@@ -347,14 +365,22 @@ class WildStringWorkerClient:
     def _api_url(self, path: str) -> str:
         return f"{self.server_url}{path}"
 
-    def claim_job(self, capabilities: dict[str, Any]) -> ClaimedJob | None:
+    def claim_job(
+        self,
+        capabilities: dict[str, Any],
+        *,
+        telemetry: dict[str, Any] | None = None,
+    ) -> ClaimedJob | None:
+        body: dict[str, Any] = {
+            "worker_name": self.worker_name,
+            "protocol_version": PROTOCOL_VERSION,
+            "capabilities": capabilities,
+        }
+        if telemetry is not None:
+            body["telemetry"] = telemetry
         resp = self._nas_client.post(
             self._api_url("/api/v1/podcasts/transcription-jobs/claim"),
-            json={
-                "worker_name": self.worker_name,
-                "protocol_version": PROTOCOL_VERSION,
-                "capabilities": capabilities,
-            },
+            json=body,
             headers=self._auth_headers(),
             timeout=self.timeout,
         )
@@ -627,17 +653,21 @@ class WildStringWorkerClient:
         chunk: int,
         total_chunks: int,
         elapsed_sec: float,
+        telemetry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "worker_name": self.worker_name,
+            "stage": stage,
+            "chunk": int(chunk),
+            "total_chunks": int(total_chunks),
+            "elapsed_sec": round(float(elapsed_sec), 2),
+        }
+        if telemetry is not None:
+            body["telemetry"] = telemetry
         try:
             resp = self._nas_client.post(
                 self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/progress"),
-                json={
-                    "worker_name": self.worker_name,
-                    "stage": stage,
-                    "chunk": int(chunk),
-                    "total_chunks": int(total_chunks),
-                    "elapsed_sec": round(float(elapsed_sec), 2),
-                },
+                json=body,
                 headers=self._auth_headers(),
                 timeout=self.timeout,
             )
@@ -754,12 +784,14 @@ class _LeaseHeartbeat:
         cancel_event: threading.Event,
         *,
         priority_pending_event: threading.Event | None = None,
+        telemetry_provider: Callable[[], dict[str, Any] | None] | None = None,
     ):
         self._client = client
         self._job_id = job_id
         self._interval = max(1.0, float(interval_sec))
         self._cancel_event = cancel_event
         self._priority_pending_event = priority_pending_event
+        self._telemetry_provider = telemetry_provider
         self._lock = threading.Lock()
         self._stage = "downloading"
         self._chunk = 0
@@ -796,6 +828,9 @@ class _LeaseHeartbeat:
                     chunk=chunk,
                     total_chunks=total_chunks,
                     elapsed_sec=time.monotonic() - self._started,
+                    telemetry=(
+                        self._telemetry_provider() if self._telemetry_provider is not None else None
+                    ),
                 )
                 if (
                     self._priority_pending_event is not None
@@ -846,9 +881,12 @@ class _BoundedPrefetcher:
         config: WorkerConfig,
         client: WildStringWorkerClient,
         capabilities: dict[str, Any],
+        *,
+        telemetry_provider: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self._config = config
         self._client = client
+        self._telemetry_provider = telemetry_provider
         self._prefetch_caps = {
             **capabilities,
             "prefetch_only": True,
@@ -875,7 +913,12 @@ class _BoundedPrefetcher:
 
     def _run_once(self) -> None:
         try:
-            job = self._client.claim_job(self._prefetch_caps)
+            job = self._client.claim_job(
+                self._prefetch_caps,
+                telemetry=(
+                    self._telemetry_provider() if self._telemetry_provider is not None else None
+                ),
+            )
         except (WorkerAuthError, WorkerProtocolUpgradeError) as exc:
             self.fatal_error = exc
             return
@@ -890,7 +933,11 @@ class _BoundedPrefetcher:
             interval = min(interval, max(5.0, job.lease_sec / 3.0))
         cancel_event = threading.Event()
         hb = _LeaseHeartbeat(
-            self._client, job.job_id, interval_sec=interval, cancel_event=cancel_event
+            self._client,
+            job.job_id,
+            interval_sec=interval,
+            cancel_event=cancel_event,
+            telemetry_provider=self._telemetry_provider,
         )
         hb.start()
         temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-prefetch-{job.job_id}-"))
@@ -990,6 +1037,9 @@ def process_claimed_job(
     allow_after_chunk: bool = False,
     prefetched: _PrefetchedJob | None = None,
     on_start_prefetch: Callable[[], None] | None = None,
+    telemetry_provider: Callable[[], dict[str, Any] | None] | None = None,
+    effective_chunk_target_sec: float | None = None,
+    outcome_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Download audio, execute transcribe/voiceprint_only/lyrics_align, and submit completion."""
     interval = config.lease_heartbeat_sec
@@ -1001,6 +1051,7 @@ def process_claimed_job(
         cancel_event = prefetched.cancel_event
         heartbeat = prefetched.heartbeat
         heartbeat._priority_pending_event = priority_pending_event
+        heartbeat._telemetry_provider = telemetry_provider
         temp_dir = prefetched.temp_dir
     else:
         cancel_event = threading.Event()
@@ -1010,6 +1061,7 @@ def process_claimed_job(
             interval_sec=interval,
             cancel_event=cancel_event,
             priority_pending_event=priority_pending_event,
+            telemetry_provider=telemetry_provider,
         )
         heartbeat.start()
         temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-job-{job.job_id}-"))
@@ -1119,6 +1171,7 @@ def process_claimed_job(
                     chunk=chunk,
                     total_chunks=total_chunks,
                     elapsed_sec=elapsed_sec,
+                    telemetry=(telemetry_provider() if telemetry_provider is not None else None),
                 )
                 if isinstance(resp, dict) and resp.get("priority_pending") is True:
                     priority_pending_event.set()
@@ -1154,7 +1207,10 @@ def process_claimed_job(
                 "job_types": ["lyrics_align"],
             }
             try:
-                priority_job = client.claim_job(priority_caps)
+                priority_job = client.claim_job(
+                    priority_caps,
+                    telemetry=(telemetry_provider() if telemetry_provider is not None else None),
+                )
             except (WorkerAuthError, WorkerProtocolUpgradeError):
                 raise
             except Exception as exc:
@@ -1200,6 +1256,7 @@ def process_claimed_job(
                     vocal_cache=vocal_cache,
                     capabilities=capabilities,
                     allow_after_chunk=False,
+                    telemetry_provider=telemetry_provider,
                 )
             except (WorkerAuthError, WorkerProtocolUpgradeError):
                 raise
@@ -1344,7 +1401,9 @@ def process_claimed_job(
                 voiceprint_extractor=effective_vp,
                 hotwords=job.hotwords,
                 prompt=job.prompt,
-                chunk_target_sec=job.chunk_target_sec or config.chunk_target_sec,
+                chunk_target_sec=(
+                    job.chunk_target_sec or effective_chunk_target_sec or config.chunk_target_sec
+                ),
                 overlap_sec=config.overlap_sec,
                 work_dir=temp_dir / "work",
                 resolve_speakers_locally=False,
@@ -1375,6 +1434,15 @@ def process_claimed_job(
         result = client.complete_job(job.job_id, payload)
         upload_sec = time.monotonic() - upload_started
         payload.metrics.stage_seconds["upload"] = round(upload_sec, 3)
+        if outcome_sink is not None:
+            outcome_sink.update(
+                {
+                    "audio_duration_sec": payload.metrics.audio_duration_sec,
+                    "wall_sec": payload.metrics.elapsed_sec + upload_sec,
+                    "download_sec": dl_sec,
+                    "peak_vram_mib": payload.metrics.peak_vram_mib,
+                }
+            )
 
         if status_tracker is not None:
             status_tracker.mark_job_finished(
@@ -1469,6 +1537,50 @@ def run_worker_loop(
         and engine is not None
         and lyrics_aligner is not None
     )
+
+    tuning_store = (
+        TuningProfileStore(config.tuning_profile_path)
+        if config.tuning_profile_path is not None
+        else None
+    )
+    initial_gpu = sample_gpu_telemetry(runtime.device) if config.telemetry_enabled else None
+    hw_fp = HardwareFingerprint(
+        device=runtime.device,
+        gpu_name=str(initial_gpu["name"]) if (initial_gpu and initial_gpu.get("name")) else None,
+        gpu_total_mib=(
+            int(initial_gpu["total_mib"])
+            if (initial_gpu and isinstance(initial_gpu.get("total_mib"), int))
+            else None
+        ),
+        engine_id=engine.engine_id if engine is not None else None,
+        model_name=engine.model_name if engine is not None else None,
+        dtype=runtime.dtype,
+    )
+    fp_key = hw_fp.digest()
+    stored_profile = tuning_store.get_profile(fp_key) if tuning_store is not None else None
+    field_sources = dict(config.tuning_field_sources or {})
+    if config.tuning_field_sources is None:
+        if config.chunk_target_sec is not None:
+            field_sources.setdefault("chunk_target_sec", "cli")
+        if config.enable_prefetch:
+            field_sources.setdefault("prefetch", "cli")
+        if config.idle_unload_sec != 120.0:
+            field_sources.setdefault("idle_unload_sec", "cli")
+    current_tuning: ResolvedTuning = resolve_tuning(
+        mode=config.tuning_mode,
+        runtime=runtime,
+        requested_prefetch=config.enable_prefetch,
+        requested_idle_unload_sec=config.idle_unload_sec,
+        requested_chunk_target_sec=config.chunk_target_sec,
+        vram_limit_mib=config.vram_limit_mib,
+        wait_limit_sec=config.wait_limit_sec,
+        field_sources=field_sources,
+        gpu_snapshot=initial_gpu,
+        profile=stored_profile,
+    )
+    for warn_msg in current_tuning.warnings:
+        LOGGER.warning("Local tuning notice: %s", warn_msg)
+
     capabilities: dict[str, Any] = {
         "job_types": effective_job_types,
         "engines": [engine.engine_id] if engine is not None else [],
@@ -1476,7 +1588,7 @@ def run_worker_loop(
         "backend": engine.engine_id if engine is not None else None,
         "device": runtime.device,
         "dtype": runtime.dtype,
-        "chunk_target_sec": config.chunk_target_sec or runtime.chunk_target_sec,
+        "chunk_target_sec": current_tuning.chunk_target_sec,
         "voiceprint": voiceprint_extractor is not None,
         "voiceprint_backend": (
             voiceprint_extractor.embedder_id if voiceprint_extractor is not None else None
@@ -1503,11 +1615,6 @@ def run_worker_loop(
         if (config.vocal_cache_enabled and lyrics_aligner is not None)
         else None
     )
-    prefetcher = (
-        _BoundedPrefetcher(config, client, capabilities)
-        if (config.enable_prefetch and not config.once and "transcribe" in effective_job_types)
-        else None
-    )
 
     last_active = time.monotonic()
     models_active = False
@@ -1524,7 +1631,29 @@ def run_worker_loop(
             voiceprint_extractor.embedding_model_id if voiceprint_extractor is not None else None
         ),
         poll_interval_sec=config.poll_interval_sec,
-        idle_unload_sec=config.idle_unload_sec,
+        idle_unload_sec=current_tuning.idle_unload_sec,
+    )
+
+    def _telemetry_snapshot() -> dict[str, Any] | None:
+        if not config.telemetry_enabled:
+            return None
+        loaded, active_id = tracker.telemetry_state()
+        return build_worker_telemetry(
+            device=runtime.device,
+            models_loaded=loaded,
+            active_job_id=active_id,
+            tuning=current_tuning,
+        )
+
+    prefetcher: _BoundedPrefetcher | None = (
+        _BoundedPrefetcher(
+            config,
+            client,
+            capabilities,
+            telemetry_provider=_telemetry_snapshot,
+        )
+        if (current_tuning.prefetch and not config.once and "transcribe" in effective_job_types)
+        else None
     )
     status_log_handler: logging.Handler | None = None
     status_server: StatusWebServer | None = None
@@ -1596,7 +1725,10 @@ def run_worker_loop(
                     }
                     before_prefetch_caps.pop("priority_only", None)
                     try:
-                        job = client.claim_job(before_prefetch_caps)
+                        job = client.claim_job(
+                            before_prefetch_caps,
+                            telemetry=_telemetry_snapshot(),
+                        )
                     except (WorkerAuthError, WorkerProtocolUpgradeError):
                         raise
                     except Exception as exc:
@@ -1615,6 +1747,7 @@ def run_worker_loop(
                                 chunk=0,
                                 total_chunks=0,
                                 elapsed_sec=candidate.download_sec + candidate.preprocess_sec,
+                                telemetry=_telemetry_snapshot(),
                             )
                         except JobCancelledError as exc:
                             LOGGER.info(
@@ -1631,7 +1764,7 @@ def run_worker_loop(
                             job = candidate.job
             if job is None:
                 try:
-                    job = client.claim_job(capabilities)
+                    job = client.claim_job(capabilities, telemetry=_telemetry_snapshot())
                     consecutive_claim_errors = 0
                 except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
@@ -1660,6 +1793,7 @@ def run_worker_loop(
                 models_active = True
                 if job.job_type in {"transcribe", "lyrics_align"}:
                     _prepare_model_family(job.job_type)
+                outcome_sink: dict[str, Any] = {}
                 try:
                     process_claimed_job(
                         job,
@@ -1677,11 +1811,39 @@ def run_worker_loop(
                         prefetched=prefetched_item,
                         on_start_prefetch=(
                             prefetcher.trigger
-                            if (prefetcher is not None and job.job_type == "transcribe")
+                            if (
+                                prefetcher is not None
+                                and current_tuning.prefetch
+                                and job.job_type == "transcribe"
+                            )
                             else None
                         ),
+                        telemetry_provider=_telemetry_snapshot,
+                        effective_chunk_target_sec=current_tuning.chunk_target_sec,
+                        outcome_sink=outcome_sink,
                     )
                     consecutive_job_failures = 0
+                    current_tuning, degraded_now = record_job_outcome(
+                        tuning_store,
+                        fp_key,
+                        current_tuning,
+                        job_type=job.job_type,
+                        success=True,
+                        audio_duration_sec=outcome_sink.get("audio_duration_sec"),
+                        wall_sec=outcome_sink.get("wall_sec"),
+                        download_sec=outcome_sink.get("download_sec"),
+                        peak_vram_mib=outcome_sink.get("peak_vram_mib"),
+                    )
+                    if degraded_now:
+                        capabilities["chunk_target_sec"] = current_tuning.chunk_target_sec
+                        LOGGER.warning(
+                            "Peak VRAM exceeded local vram_limit_mib=%s; applying conservative tuning between jobs (prefetch=%s, idle_unload=%.0fs, chunk=%.0fs)",
+                            current_tuning.vram_limit_mib,
+                            current_tuning.prefetch,
+                            current_tuning.idle_unload_sec,
+                            current_tuning.chunk_target_sec,
+                        )
+                        _unload_all()
                 except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
                 except JobCancelledError as exc:
@@ -1689,6 +1851,24 @@ def run_worker_loop(
                 except Exception as exc:
                     consecutive_job_failures += 1
                     LOGGER.exception("Job %s failed: %s", job.job_id, exc)
+                    err_code, _ = _classify_job_error(exc)
+                    if err_code == "inference_oom":
+                        _unload_all()
+                        current_tuning, _ = record_job_outcome(
+                            tuning_store,
+                            fp_key,
+                            current_tuning,
+                            job_type=job.job_type,
+                            success=False,
+                            oom=True,
+                        )
+                        capabilities["chunk_target_sec"] = current_tuning.chunk_target_sec
+                        LOGGER.warning(
+                            "Degraded local tuning after OOM (prefetch=%s, idle_unload=%.0fs, chunk=%.0fs)",
+                            current_tuning.prefetch,
+                            current_tuning.idle_unload_sec,
+                            current_tuning.chunk_target_sec,
+                        )
                     if not config.once and consecutive_job_failures >= 2:
                         fail_backoff = min(
                             60.0,
@@ -1714,8 +1894,8 @@ def run_worker_loop(
             if config.once or stop.is_set():
                 break
 
-            if models_active and (time.monotonic() - last_active) >= config.idle_unload_sec:
-                LOGGER.info("Unloading idle models after %.0fs", config.idle_unload_sec)
+            if models_active and (time.monotonic() - last_active) >= current_tuning.idle_unload_sec:
+                LOGGER.info("Unloading idle models after %.0fs", current_tuning.idle_unload_sec)
                 _unload_all()
 
             if sleep_fn is not None:

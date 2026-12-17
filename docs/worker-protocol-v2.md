@@ -61,9 +61,39 @@ Request:
     "lyrics_aligner": "auto",
     "lyrics_separator": "demucs",
     "after_chunk": true
+  },
+  "telemetry": {
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+      "utilization_pct": 12,
+      "used_mib": 3417,
+      "total_mib": 8151,
+      "temperature_c": 58,
+      "allocated_mib": 2902,
+      "reserved_mib": 3072,
+      "peak_mib": 2935
+    },
+    "models_loaded": true,
+    "active_job_id": null,
+    "version": "0.1.0",
+    "tuning": {
+      "mode": "auto",
+      "source": "default",
+      "prefetch": false,
+      "idle_unload_sec": 120.0,
+      "chunk_target_sec": 540.0
+    }
   }
 }
 ```
+
+Top-level `telemetry` whitelist (optional on both `/claim` and `/progress`, NEVER nested inside `capabilities`):
+- `gpu`: `null` (when unavailable / CPU / MPS / sensor error) or object containing **only present** fields from `{name, utilization_pct, used_mib, total_mib, temperature_c, allocated_mib, reserved_mib, peak_mib}` (numeric fields omitted when unavailable).
+- `models_loaded`: `bool`
+- `active_job_id`: `str | null` (the node's currently active foreground primary job; lease/prefetch/suspended ownership is derived server-side).
+- `version`: `str`
+- `tuning`: `{mode: "auto"|"bounded"|"fixed", source: "default"|"file"|"env"|"cli"|"measured", prefetch: bool, idle_unload_sec: number, chunk_target_sec: number, vram_limit_mib?: int, wait_limit_sec?: number}`.
+- Sampling is bounded (`1.5s` timeout), cached (`1.5s` TTL), fail-safe, and works without enabling the local HTTP status server (`status_port = 0`). Logs, URLs, credentials, file paths, lyrics, and history are **never** included.
 
 Scheduling capability flags in `capabilities`:
 - `after_chunk: true`: advertised **only** when the node supports both `transcribe` and `lyrics_align` with chunk checkpointing enabled (disabled via `--no-after-chunk`).
@@ -127,7 +157,28 @@ Request:
   "stage": "transcribing",
   "chunk": 3,
   "total_chunks": 11,
-  "elapsed_sec": 124.5
+  "elapsed_sec": 124.5,
+  "telemetry": {
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+      "utilization_pct": 95,
+      "used_mib": 4120,
+      "total_mib": 8151,
+      "temperature_c": 64
+    },
+    "models_loaded": true,
+    "active_job_id": "job_01J...",
+    "version": "0.1.0",
+    "tuning": {
+      "mode": "bounded",
+      "source": "env",
+      "prefetch": false,
+      "idle_unload_sec": 120.0,
+      "chunk_target_sec": 360.0,
+      "vram_limit_mib": 6144,
+      "wait_limit_sec": 45.0
+    }
+  }
 }
 ```
 

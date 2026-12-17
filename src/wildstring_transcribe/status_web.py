@@ -122,6 +122,35 @@ def _query_nvidia_smi(device_idx: int) -> dict[str, Any] | None:
     return result
 
 
+_GPU_TELEMETRY_NUMERIC_KEYS: tuple[str, ...] = (
+    "utilization_pct",
+    "used_mib",
+    "total_mib",
+    "temperature_c",
+    "allocated_mib",
+    "reserved_mib",
+    "peak_mib",
+)
+
+
+def sample_gpu_telemetry(device: str) -> dict[str, Any] | None:
+    """Return bounded, cached, whitelisted GPU telemetry (present numeric values only) or None."""
+    raw = _read_gpu_snapshot(device)
+    if not raw:
+        return None
+    out: dict[str, Any] = {}
+    name = raw.get("name")
+    if isinstance(name, str) and name.strip():
+        out["name"] = name.strip()[:128]
+    for key in _GPU_TELEMETRY_NUMERIC_KEYS:
+        val = raw.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, (int, float)):
+            out[key] = int(round(float(val)))
+    return out or None
+
+
 def _read_gpu_snapshot(device: str) -> dict[str, Any] | None:
     """Combine nvidia-smi telemetry (utilization/VRAM/temp) with loaded PyTorch CUDA stats."""
     if not device.startswith("cuda"):
@@ -357,6 +386,16 @@ class WorkerStatusTracker:
     def mark_models_unloaded(self) -> None:
         with self._lock:
             self._models_loaded = False
+
+    def telemetry_state(self) -> tuple[bool, str | None]:
+        """Return thread-safe ``(models_loaded, active_job_id)`` without touching HTTP state."""
+        with self._lock:
+            active_id = (
+                str(self._current_job["job_id"])
+                if (self._current_job is not None and self._current_job.get("job_id"))
+                else None
+            )
+            return bool(self._models_loaded), active_id
 
     def mark_stopped(self) -> None:
         with self._lock:
