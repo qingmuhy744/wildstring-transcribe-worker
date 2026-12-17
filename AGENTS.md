@@ -11,7 +11,7 @@
 
 ## 2. 环境与常用命令
 
-- 使用 `uv` 与根目录 `uv.lock` 管理依赖；`.python-version` 为 `3.12`（`requires-python >=3.10,<3.14`）。
+- 使用 `uv` 与根目录 `uv.lock` 管理依赖；`.python-version` 为 `3.12`（`requires-python >=3.11,<3.14`）。
 - 常用命令统一通过 `Makefile` 执行：
   - `make setup`：按锁文件安装开发依赖并安装 `pre-commit` 与 `commit-msg` Git 钩子；
   - `make check`：运行全部静态检查（`pre-commit` 含 Ruff、Bandit、大文件拦截与私钥检测）；

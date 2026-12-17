@@ -9,7 +9,7 @@ Cross-platform, stateless podcast transcription and speaker voiceprint worker fo
 
 ## Prerequisites
 
-- Python `>=3.10,<3.14`
+- Python `>=3.11,<3.14`
 - `ffmpeg` and `ffprobe` on `PATH`
 - [`uv`](https://docs.astral.sh/uv/) (recommended)
 
@@ -112,7 +112,19 @@ Run as a background daemon:
 uv run wildstring-transcribe worker
 ```
 
-All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
+Enable the optional zero-dependency read-only status web UI (`/` dashboard, `/api/status` JSON, `/healthz` probe):
+
+```bash
+# Local loopback only (default host 127.0.0.1)
+make worker
+
+# Expose over Tailscale / LAN (override host/port via Makefile or CLI flags)
+make worker STATUS_HOST=0.0.0.0 STATUS_PORT=8765
+# or directly:
+uv run --extra all wildstring-transcribe worker --status-host 0.0.0.0 --status-port 8765
+```
+
+All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
 See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, and [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the empirical voiceprint model & parameter selection report.
 

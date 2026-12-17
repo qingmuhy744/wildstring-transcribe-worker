@@ -110,8 +110,12 @@ def _load_audio_waveform(audio_path: Path, sampling_rate: int) -> np.ndarray:
             audio = np.mean(audio, axis=-1, dtype=np.float32)
         if sr == sampling_rate:
             return np.ascontiguousarray(audio, dtype=np.float32)
-    except Exception:
-        pass
+    except (OSError, RuntimeError, ValueError):
+        # Fallback to transformers.audio_utils.load_audio when soundfile cannot decode or resample.
+        LOGGER.debug(
+            "soundfile fast-path unavailable for %s; falling back to transformers loader",
+            audio_path,
+        )
 
     from transformers.audio_utils import load_audio
 

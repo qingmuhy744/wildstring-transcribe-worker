@@ -7,7 +7,7 @@ name = "wildstring-transcribe-worker"
 version = "0.1.0"
 description = "Cross-platform podcast transcription and speaker voiceprint worker for WildString"
 readme = "README.md"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
 dependencies = [
   "numpy>=1.26,<3",
@@ -59,7 +59,7 @@ packages = ["src/wildstring_transcribe"]
 required-version = ">=0.13.1"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 extend-exclude = [".cache", ".venv"]
 

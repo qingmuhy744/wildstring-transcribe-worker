@@ -76,9 +76,11 @@ class ChunkTranscriber(Protocol):
         *,
         prompt: str,
         max_new_tokens: int,
-    ) -> ChunkTranscriptionOutput: ...
+    ) -> ChunkTranscriptionOutput:
+        raise NotImplementedError
 
-    def unload(self) -> None: ...
+    def unload(self) -> None:
+        raise NotImplementedError
 
 
 @runtime_checkable
@@ -93,9 +95,11 @@ class TranscriptionEngine(Protocol):
         audio_16k_path: Path,
         duration_sec: float,
         context: EngineContext,
-    ) -> EngineResult: ...
+    ) -> EngineResult:
+        raise NotImplementedError
 
-    def unload(self) -> None: ...
+    def unload(self) -> None:
+        raise NotImplementedError
 
 
 class ChunkedDiarizeEngine:
