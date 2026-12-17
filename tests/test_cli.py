@@ -26,7 +26,7 @@ def test_cli_check(capsys) -> None:
     rc = cli.main(["check"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["protocol_version"] == 2
+    assert out["protocol_version"] == 1
     assert "runtime" in out
     assert "models" in out
     assert "modules" in out
@@ -103,7 +103,7 @@ def test_cli_local_end_to_end(monkeypatch, tmp_path: Path, capsys) -> None:
     assert seg_rows[0]["text"] == "嗨大家好，我是徐涛。"
 
     result_obj = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
-    assert result_obj["protocol_version"] == 2
+    assert result_obj["protocol_version"] == 1
     assert result_obj["chunks"]["source"] == "sample.wav"
     assert result_obj["metrics"]["backend"] == "stub"
 
@@ -271,7 +271,7 @@ def test_moss_upstream_warning_and_log_filter() -> None:
     assert [str(item.message) for item in caught] == ["Keep unrelated future warning"]
 
 
-def test_cli_worker_v2_flags_and_426_exit_code(monkeypatch, capsys) -> None:
+def test_cli_worker_flags_and_426_exit_code(monkeypatch, capsys) -> None:
     for key in (
         "WILDSTRING_DISABLE_AFTER_CHUNK",
         "WILDSTRING_WORKER_PREFETCH",

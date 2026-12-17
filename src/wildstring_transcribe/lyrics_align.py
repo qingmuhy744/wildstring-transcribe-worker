@@ -245,7 +245,7 @@ class LyricsAlignmentResult:
         return bundle
 
     def to_protocol_dict(self) -> dict[str, Any]:
-        """Serialize for Worker Protocol v2 `complete` payload (`lyrics_result`)."""
+        """Serialize for Worker Protocol v1 `complete` payload (`lyrics_result`)."""
         diagnostics: list[dict[str, Any]] = []
         for i, line in enumerate(self.lines):
             row: dict[str, Any] = {
@@ -329,7 +329,7 @@ def parse_input_lyrics(
 ) -> ParsedLyricsInput:
     """Parse plain static lyrics or LRC text while separating metadata from sung lines.
 
-    When `line_ids` is provided (Worker Protocol v2 server-dispatched pure sung lines),
+    When `line_ids` is provided (Worker Protocol v1 server-dispatched pure sung lines),
     preserves exact input line count, order, original text, repeated choruses, and
     duplicate-timestamp lines without filtering, re-sorting, or guessing translations.
     """

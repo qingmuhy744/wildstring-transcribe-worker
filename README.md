@@ -4,7 +4,7 @@ Cross-platform, stateless podcast transcription and speaker voiceprint worker fo
 
 - **Local CLI (`local`)**: One-command pipeline (`ffmpeg` 16 kHz normalization -> pluggable ASR/diarization engine -> speaker embedding & cue seeds -> WildString-compatible `segments.json` + `result.json`, plus optional `.srt` / `.txt`).
 - **Pull Worker (`worker`)**: Stateless HTTP pull client (`--once` or daemon loop) with direct CDN audio fetch, same-origin NAS fallback, periodic lease heartbeats, and automatic VRAM unload when idle.
-- **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v2](docs/worker-protocol-v2.md) submission contract.
+- **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v1](docs/worker-protocol-v1.md) submission contract.
 - **Cross-Platform Pure Python + Lightweight NAS Container**: No `.sh` scripts; supports Linux/Windows CUDA (`bfloat16`, 540s chunks), macOS Apple Silicon MPS (`float16`, 270s chunks), remote `vllm` servers, and a standalone lightweight CPU Docker image (`Dockerfile`) for `voiceprint_only` jobs on NAS (~260 MB RAM, zero PyTorch).
 
 ## Prerequisites
@@ -139,7 +139,7 @@ uv run --extra all wildstring-transcribe worker --status-host 0.0.0.0 --status-p
 
 All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_TUNING_MODE`, `WILDSTRING_TUNING_PREFERENCE`, `WILDSTRING_VRAM_LIMIT_MIB`, `WILDSTRING_WAIT_LIMIT_SEC`, `WILDSTRING_WORKER_PREFETCH` / `--prefetch` / `--no-prefetch`, `WILDSTRING_DISABLE_VOCAL_CACHE`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
-See [docs/worker-protocol-v2.md](docs/worker-protocol-v2.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
+See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
 
 ## Development
 
