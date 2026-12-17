@@ -144,6 +144,7 @@ class MossHFBackend:
         self._torch: Any = None
         self._torch_device: Any = None
         self._torch_dtype: Any = None
+        self.last_load_sec: float = 0.0
 
     @property
     def is_loaded(self) -> bool:
@@ -208,13 +209,14 @@ class MossHFBackend:
         self._torch = torch
         self._torch_device = torch_device
         self._torch_dtype = torch_dtype
+        self.last_load_sec = time.monotonic() - load_started
         LOGGER.info(
             "Loaded MOSS model %s on %s (%s, attn=%s) in %.1fs",
             self.model_name,
             torch_device,
             self.runtime.dtype,
             chosen_attn,
-            time.monotonic() - load_started,
+            self.last_load_sec,
         )
 
     def transcribe_chunk(

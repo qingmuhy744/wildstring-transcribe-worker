@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 __version__ = "0.1.0"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_TRANSCRIPTION_MODEL = "OpenMOSS-Team/MOSS-Transcribe-Diarize"
 DEFAULT_VOICEPRINT_BACKEND = "campplus-onnx"
 

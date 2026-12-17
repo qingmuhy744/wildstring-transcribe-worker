@@ -26,7 +26,7 @@ def test_cli_check(capsys) -> None:
     rc = cli.main(["check"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["protocol_version"] == 1
+    assert out["protocol_version"] == 2
     assert "runtime" in out
     assert "models" in out
     assert "modules" in out
@@ -103,7 +103,7 @@ def test_cli_local_end_to_end(monkeypatch, tmp_path: Path, capsys) -> None:
     assert seg_rows[0]["text"] == "嗨大家好，我是徐涛。"
 
     result_obj = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
-    assert result_obj["protocol_version"] == 1
+    assert result_obj["protocol_version"] == 2
     assert result_obj["chunks"]["source"] == "sample.wav"
     assert result_obj["metrics"]["backend"] == "stub"
 
@@ -269,3 +269,52 @@ def test_moss_upstream_warning_and_log_filter() -> None:
             )
             warnings.warn("Keep unrelated future warning", FutureWarning, stacklevel=2)
     assert [str(item.message) for item in caught] == ["Keep unrelated future warning"]
+
+
+def test_cli_worker_v2_flags_and_426_exit_code(monkeypatch, capsys) -> None:
+    for key in (
+        "WILDSTRING_DISABLE_AFTER_CHUNK",
+        "WILDSTRING_WORKER_PREFETCH",
+        "WILDSTRING_MAX_CHUNK_RETRIES",
+        "WILDSTRING_DISABLE_VOCAL_CACHE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("WILDSTRING_DISABLE_AFTER_CHUNK", "true")
+    monkeypatch.setenv("WILDSTRING_WORKER_PREFETCH", "1")
+    monkeypatch.setenv("WILDSTRING_MAX_CHUNK_RETRIES", "3")
+    monkeypatch.setenv("WILDSTRING_DISABLE_VOCAL_CACHE", "yes")
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["worker", "--server", "https://nas.example.com", "--token", "tok"])
+    assert args.no_after_chunk is True
+    assert args.prefetch is True
+    assert args.max_chunk_retries == 3
+    assert args.no_vocal_cache is True
+
+    class _StubEngine:
+        engine_id = "stub"
+        model_name = "stub"
+
+        def unload(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "_build_backends", lambda _a, _rt, **_kw: (_StubEngine(), None))
+
+    def _raise_426(*_a, **_kw):
+        raise cli.WorkerProtocolUpgradeError("HTTP 426 Upgrade Required")
+
+    monkeypatch.setattr(cli, "run_worker_loop", _raise_426)
+    rc = cli.main(
+        [
+            "--no-env-file",
+            "worker",
+            "--server",
+            "https://nas.example.com",
+            "--token",
+            "tok",
+            "--once",
+        ]
+    )
+    assert rc == 3
+    assert "Protocol upgrade required" in capsys.readouterr().err

@@ -57,6 +57,7 @@ from wildstring_transcribe.worker import (
     WildStringWorkerClient,
     WorkerAuthError,
     WorkerConfig,
+    WorkerProtocolUpgradeError,
     run_worker_loop,
 )
 
@@ -506,6 +507,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_str("WILDSTRING_LYRICS_ZH_MODEL", DEFAULT_W2V_ZH_MODEL),
         help="Hugging Face repo ID or local path for Chinese CTC aligner.",
     )
+    worker_p.add_argument(
+        "--no-after-chunk",
+        action="store_true",
+        default=_env_bool("WILDSTRING_DISABLE_AFTER_CHUNK", False),
+        help="Disable priority lyrics preemption at podcast chunk boundaries.",
+    )
+    worker_p.add_argument(
+        "--prefetch",
+        action="store_true",
+        default=_env_bool("WILDSTRING_WORKER_PREFETCH", False),
+        help="Enable bounded 1-slot background prefetching for podcast jobs.",
+    )
+    worker_p.add_argument(
+        "--max-chunk-retries",
+        type=int,
+        default=_env_int("WILDSTRING_MAX_CHUNK_RETRIES", 2),
+        help="Maximum targeted retries per anomalous transcription chunk (default: 2).",
+    )
+    worker_p.add_argument(
+        "--no-vocal-cache",
+        action="store_true",
+        default=_env_bool("WILDSTRING_DISABLE_VOCAL_CACHE", False),
+        help="Disable bounded local cache for separated vocal stems.",
+    )
     _add_backend_options(worker_p)
 
     align_p = sub.add_parser(
@@ -880,6 +905,10 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         job_types=job_types,
         status_host=args.status_host,
         status_port=args.status_port,
+        enable_after_chunk=not bool(args.no_after_chunk),
+        enable_prefetch=bool(args.prefetch),
+        max_chunk_retries=max(0, int(args.max_chunk_retries)),
+        vocal_cache_enabled=not bool(args.no_vocal_cache),
     )
     client = WildStringWorkerClient(
         server_url=config.server_url,
@@ -901,6 +930,9 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     except WorkerAuthError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    except WorkerProtocolUpgradeError as exc:
+        print(f"Protocol upgrade required: {exc}", file=sys.stderr)
+        return 3
     finally:
         client.close()
 

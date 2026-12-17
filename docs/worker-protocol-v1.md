@@ -1,6 +1,8 @@
-# WildString Transcription Worker Protocol v1
+# WildString Transcription Worker Protocol (v2)
 
-`PROTOCOL_VERSION = 1`
+`PROTOCOL_VERSION = 2`
+
+> **Protocol v2 cutover**: Workers send `X-WildString-Worker-Protocol: 2` and `"protocol_version": 2` on `claim` and `complete`, while retaining the existing `/api/v1/podcasts/transcription-jobs/...` HTTP routes. Legacy v1 compatibility flags (such as `supports_prefetch`) are removed; HTTP `426 Upgrade Required` is treated as a fatal protocol mismatch that stops the worker immediately (CLI exit code `3`).
 
 This document defines the HTTP pull contract between stateless compute nodes (`wildstring-transcribe worker`) and the WildString NAS server, as well as the model-agnostic transcript payload shared with cloud-ASR executors (such as Google Gemini Audio or Cloud Speech-to-Text).
 
@@ -22,13 +24,13 @@ Every worker request to WildString MUST include:
 
 ```http
 Authorization: Bearer <worker_token>
-X-WildString-Worker-Protocol: 1
+X-WildString-Worker-Protocol: 2
 ```
 
 - Worker tokens are scoped solely to transcription job lifecycle endpoints and job-scoped audio fallback downloads (`GET /api/v1/podcasts/transcription-jobs/{job_id}/audio`).
 - Worker tokens are **never** sent to `source_audio_url` (public RSS/podcast CDNs) or across cross-origin HTTP redirects.
 - Workers reject non-`http(s)` audio URLs and cap streaming downloads at `1 GiB` (`MAX_AUDIO_BYTES`, matching WildString's podcast audio limit).
-- HTTP `401` / `403` terminates the worker rather than spinning on retries.
+- HTTP `401` / `403` terminates the worker (`exit 2`); HTTP `426 Upgrade Required` terminates the worker immediately with a protocol upgrade message (`exit 3`) rather than retrying.
 
 ## 3. Endpoints
 
@@ -40,9 +42,9 @@ Request:
 ```json
 {
   "worker_name": "company-pc",
-  "protocol_version": 1,
+  "protocol_version": 2,
   "capabilities": {
-    "job_types": ["transcribe", "voiceprint_only"],
+    "job_types": ["transcribe", "voiceprint_only", "lyrics_align"],
     "engines": ["moss-hf"],
     "engine": "moss-hf",
     "backend": "moss-hf",
@@ -54,10 +56,19 @@ Request:
     "voiceprint_backends": ["campplus-onnx"],
     "voiceprint_model": "campplus-zh-cn-192",
     "audio_codecs": ["opus", "ogg", "mp3", "m4a", "aac", "flac", "wav"],
-    "prefer_compact_nas_audio": true
+    "prefer_compact_nas_audio": true,
+    "lyrics_align": true,
+    "lyrics_aligner": "auto",
+    "lyrics_separator": "demucs",
+    "after_chunk": true
   }
 }
 ```
+
+Scheduling capability flags in `capabilities`:
+- `after_chunk: true`: advertised **only** when the node supports both `transcribe` and `lyrics_align` with chunk checkpointing enabled (disabled via `--no-after-chunk`).
+- `priority_only: true` + `job_types: ["lyrics_align"]`: temporary override sent at a safe podcast chunk boundary when `progress` returned `priority_pending: true` (or before starting a prefetched background podcast). Claims at most one priority song; `204` resumes immediately.
+- `prefetch_only: true` + `job_types: ["transcribe"]`: optional bounded 1-slot background prefetch (opt-in via `--prefetch` / `WILDSTRING_WORKER_PREFETCH=1`) that pre-downloads and normalizes the next podcast job while maintaining its own lease heartbeat.
 
 A standalone lightweight NAS voiceprint container advertises `"job_types": ["voiceprint_only"]`, `"engines": []`, and `"voiceprint_backends": ["campplus-onnx"]`, so the server never dispatches heavy ASR jobs to it.
 
@@ -119,11 +130,13 @@ Request:
 }
 ```
 
-`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`.
+`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`, `"separating"`, `"aligning"`.
 
 Responses:
-- `200 OK`: `{"ok": true, "cancelled": false, "lease_expires_at": "2026-12-16T08:10:00Z"}`
+- `200 OK`: `{"ok": true, "cancelled": false, "priority_pending": false, "lease_expires_at": "2026-12-16T08:10:00Z"}`
+  - When `priority_pending` is `true` and the node advertised `after_chunk: true`, at the next safe podcast chunk boundary the worker keeps the podcast lease heartbeat alive, calls `claim` with `priority_only: true` and `job_types: ["lyrics_align"]`, unloads MOSS if a song is claimed (`200`), executes 1 song, unloads lyrics models, and resumes the podcast from the next chunk (or resumes immediately on `204`).
 - `200 OK` with `{"cancelled": true}` **or** `409 Conflict` (`job_cancelled` / `job_lease_lost`): the worker immediately aborts remaining chunks, releases GPU/MPS memory, and does **not** call `/complete` or `/fail`.
+- `426 Upgrade Required`: fatal protocol mismatch; aborts immediately.
 
 ### 3.4 Complete Job
 
@@ -136,7 +149,7 @@ Headers include `Idempotency-Key: {job_id}:complete:{worker_name}`. Workers retr
 Request:
 ```json
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "job_type": "transcribe",
   "worker_name": "company-pc",
   "transcription_model": "OpenMOSS-Team/MOSS-Transcribe-Diarize",
@@ -192,7 +205,27 @@ Request:
     "downloaded_bytes": 96421888,
     "audio_sha256": "a3c9...sha256_when_original_else_null...",
     "peak_vram_mib": 4890,
-    "chunk_metrics": []
+    "chunk_metrics": [
+      {
+        "index": 0,
+        "duration_sec": 540.0,
+        "wall_sec": 38.2,
+        "prompt_tokens": 120,
+        "generated_tokens": 2150,
+        "max_new_tokens": 8072,
+        "segment_count": 64,
+        "retry_count": 0,
+        "anomaly_reason": null
+      }
+    ],
+    "stage_seconds": {
+      "download": 4.1,
+      "preprocess": 2.3,
+      "model_load": 1.2,
+      "inference": 420.5,
+      "chunk_retries": 0.0,
+      "voiceprint": 3.4
+    }
   }
 }
 ```
@@ -213,27 +246,28 @@ Request:
 }
 ```
 
-Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
+Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `invalid_lyrics_line_ids`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
 
-### 3.6 Optional `lyrics_align` Job Type
+### 3.6 `lyrics_align` Job Type
 
-Workers started with `--job-types ...,lyrics_align` advertise `"lyrics_align"` in `capabilities.job_types` (plus `capabilities.lyrics_align = true`, `lyrics_aligner`, `lyrics_separator`).
+Workers started with `--job-types ...,lyrics_align` advertise `"lyrics_align"` in `capabilities.job_types` (plus `capabilities.lyrics_align = true`, `lyrics_aligner`, `lyrics_separator`, and `after_chunk: true` when paired with `transcribe`).
 
 Claim payload fields for `job_type = "lyrics_align"`:
-- `track_id` (or `episode_id`): target track identifier.
-- `source_audio_url` / `nas_audio_url`: song audio stream.
-- `lyrics_text` (required): plain static lyrics or existing LRC to calibrate (preserved verbatim).
+- `track_id` (required in v2; fallback `episode_id`): target track identifier.
+- `audio_fetch_mode`: `"nas_only"` with `nas_audio_url` (song audio stream).
+- `lyrics_text` (required): pure sung lyrics per line (or millisecond-timed LRC per line in `calibrate` mode).
+- `lyrics_line_ids`: `string[]` (strict 1:1 line IDs in v2). When provided, the server has already stripped non-sung credits and translations; the worker **strictly preserves** exact line count, input order, verbatim text, identical-timestamp lines (in `calibrate` mode), and repeated choruses without metadata filtering, re-sorting, or translation guessing. Count mismatch fails non-retryably with `error_code = "invalid_lyrics_line_ids"`.
 - `lyrics_mode`: `"align"` (default) or `"calibrate"`.
-- `lyrics_bilingual_interleaved`: `bool` (optional, default `false`).
+- `lyrics_bilingual_interleaved`: `bool` (optional, default `false`, ignored when `lyrics_line_ids` is set).
 - `lyrics_lead_ms`: `int` (optional visual lead-in offset in ms, default `0`).
-- `track_title` / `track_artists`: optional metadata hints for credit-header filtering.
+- `track_title` / `track_artists`: optional metadata hints (used only when `lyrics_line_ids` is absent).
 
 Complete payload sets `job_type = "lyrics_align"` and includes `lyrics_result`:
-- `bundle`: WildString `wildstring.sidecar.lyrics.v1` JSON object (`lines[].time_ms`, `end_ms`, `words[]`, optional `layers.translation`).
+- `bundle`: WildString `wildstring.sidecar.lyrics.v1` JSON object (`lines[].time_ms`, `end_ms`, `words[]`, optional `layers.translation`). When `lyrics_line_ids` was provided, `bundle.lines` has exact 1:1 correspondence in order with `lyrics_line_ids`.
 - `lrc` / `enhanced_lrc`: standard and word-timed LRC strings.
-- `line_diagnostics`: per-line confidence (`0..1`), `low_confidence` flag, and `old_time_ms` / `offset_ms` diff.
+- `line_diagnostics`: per-line `line_id` (matching `lyrics_line_ids` and `bundle.lines` 1:1), `confidence` (`0..1`), `low_confidence` flag, and `old_time_ms` / `offset_ms` diff.
 - `calibration`: when input had timestamps, reports `median_offset_ms`, `offset_iqr_ms`, `within_150ms_ratio`, `is_uniform_offset`, and `recommended_strategy` (`"global_offset"` vs `"realign"`).
-- `metrics`: vocal separation & forced-alignment latency and VRAM telemetry.
+- `metrics`: vocal separation & forced-alignment latency, `vocal_cache_hit`, `stage_seconds` (`download`, `separating`, `aligning`), and VRAM telemetry.
 
 ## 4. WildString Local `segments.json` Compatibility
 
