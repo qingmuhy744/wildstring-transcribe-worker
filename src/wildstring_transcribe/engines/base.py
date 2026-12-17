@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -19,8 +20,18 @@ from wildstring_transcribe.schemas import (
     TranscriptSegment,
 )
 
+LOGGER = logging.getLogger(__name__)
 ProgressCallback = Callable[[str, int, int, float], None]
 PromptBuilder = Callable[[str | None, list[str] | None], str]
+
+
+def _format_mmss(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 @dataclass(slots=True)
@@ -131,6 +142,20 @@ class ChunkedDiarizeEngine:
             full_prompt = (context.prompt or "").strip()
 
         total_chunks = len(plan.chunks)
+        LOGGER.info(
+            "Planned %d chunk(s) for %s audio (target=%.0fs, overlap=%.0fs)",
+            total_chunks,
+            _format_mmss(duration_sec),
+            target,
+            context.overlap_sec,
+        )
+        if context.progress_callback is not None:
+            context.progress_callback(
+                "transcribing",
+                0,
+                total_chunks,
+                time.monotonic() - context.started_at,
+            )
         chunk_segments: dict[int, list[TranscriptSegment]] = {}
         chunk_metrics: list[ChunkMetric] = []
 
@@ -138,6 +163,15 @@ class ChunkedDiarizeEngine:
         for chunk in plan.chunks:
             if context.cancel_event is not None and context.cancel_event.is_set():
                 raise JobCancelledError("Transcription job cancelled before chunk inference")
+            done_idx = chunk.index + 1
+            LOGGER.info(
+                "Chunk %d/%d starting (%s-%s, %.1fs)...",
+                done_idx,
+                total_chunks,
+                _format_mmss(chunk.start),
+                _format_mmss(chunk.start + chunk.duration),
+                chunk.duration,
+            )
             out = self.transcriber.transcribe_chunk(
                 chunk_wavs[chunk.index],
                 prompt=full_prompt,
@@ -155,12 +189,29 @@ class ChunkedDiarizeEngine:
                     segment_count=len(out.segments),
                 )
             )
+            elapsed = time.monotonic() - context.started_at
+            remaining = total_chunks - done_idx
+            eta_suffix = ""
+            if remaining > 0:
+                avg_wall = sum(m.wall_sec for m in chunk_metrics) / len(chunk_metrics)
+                eta_suffix = f", eta~{_format_mmss(avg_wall * remaining)}"
+            LOGGER.info(
+                "Chunk %d/%d finished in %.1fs (audio=%.1fs, segments=%d, tokens=%d, elapsed=%s%s)",
+                done_idx,
+                total_chunks,
+                out.wall_sec,
+                chunk.duration,
+                len(out.segments),
+                out.generated_tokens,
+                _format_mmss(elapsed),
+                eta_suffix,
+            )
             if context.progress_callback is not None:
                 context.progress_callback(
                     "transcribing",
-                    chunk.index + 1,
+                    done_idx,
                     total_chunks,
-                    time.monotonic() - context.started_at,
+                    elapsed,
                 )
 
         merged_segments = merge_chunk_segments(plan, chunk_segments)

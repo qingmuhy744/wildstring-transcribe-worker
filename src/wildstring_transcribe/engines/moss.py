@@ -10,6 +10,8 @@ import io
 import json
 import logging
 import time
+import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,41 @@ from wildstring_transcribe.runtime import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+# Upstream OpenMOSS-Team/MOSS-Transcribe-Diarize remote model code still defines
+# `feature_extractor_class = "AutoFeatureExtractor"` and forwards `past_key_values`
+# alongside `cache` under transformers 5.x. Filter only those two harmless notices.
+_UPSTREAM_TRANSFORMERS_LOG_SNIPPETS = (
+    "MossTranscribeDiarizeProcessor",
+    "`past_key_values`/`cache_params` are deprecated",
+)
+
+
+class _MossUpstreamDeprecationFilter(logging.Filter):
+    """Drop known harmless upstream MOSS remote-code deprecation logs under transformers 5.x."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return not any(snippet in message for snippet in _UPSTREAM_TRANSFORMERS_LOG_SNIPPETS)
+
+
+def _install_transformers_log_filter() -> None:
+    logger = logging.getLogger("transformers")
+    if not any(isinstance(f, _MossUpstreamDeprecationFilter) for f in logger.filters):
+        logger.addFilter(_MossUpstreamDeprecationFilter())
+
+
+@contextlib.contextmanager
+def _suppress_moss_upstream_warnings() -> Iterator[None]:
+    _install_transformers_log_filter()
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Both `past_key_values` and `cache` are set.*",
+            category=FutureWarning,
+        )
+        yield
+
 
 DEFAULT_MOSS_PROMPT = (
     "请将音频转写为文本，每一段需以起始时间戳和说话人编号"
@@ -119,50 +156,62 @@ class MossHFBackend:
         if torch_device.type == "cpu":
             torch_dtype = torch.float32
 
+        load_started = time.monotonic()
         candidates = _attention_candidates(torch_device)
         model = None
-        for attn_impl in candidates:
+        chosen_attn = candidates[-1]
+        with _suppress_moss_upstream_warnings():
+            for attn_impl in candidates:
+                try:
+                    model = AutoModelForCausalLM.from_pretrained(
+                        self.model_name,
+                        revision=self.revision,
+                        trust_remote_code=True,
+                        dtype="auto",
+                        attn_implementation=attn_impl,
+                    )
+                    chosen_attn = attn_impl
+                    if attn_impl == "eager":
+                        LOGGER.warning(
+                            "Loaded MOSS model with eager attention; SDPA/flash-attn recommended."
+                        )
+                    break
+                except Exception:
+                    if attn_impl == candidates[-1]:
+                        raise
+                    LOGGER.warning(
+                        "attn_implementation=%s failed, trying fallback",
+                        attn_impl,
+                        exc_info=True,
+                    )
+
             try:
-                model = AutoModelForCausalLM.from_pretrained(
+                processor = AutoProcessor.from_pretrained(
                     self.model_name,
                     revision=self.revision,
                     trust_remote_code=True,
-                    dtype="auto",
-                    attn_implementation=attn_impl,
+                    fix_mistral_regex=True,
                 )
-                if attn_impl == "eager":
-                    LOGGER.warning(
-                        "Loaded MOSS model with eager attention; SDPA/flash-attn recommended."
-                    )
-                break
-            except Exception:
-                if attn_impl == candidates[-1]:
-                    raise
-                LOGGER.warning(
-                    "attn_implementation=%s failed, trying fallback",
-                    attn_impl,
-                    exc_info=True,
+            except TypeError:
+                processor = AutoProcessor.from_pretrained(
+                    self.model_name,
+                    revision=self.revision,
+                    trust_remote_code=True,
                 )
-
-        try:
-            processor = AutoProcessor.from_pretrained(
-                self.model_name,
-                revision=self.revision,
-                trust_remote_code=True,
-                fix_mistral_regex=True,
-            )
-        except TypeError:
-            processor = AutoProcessor.from_pretrained(
-                self.model_name,
-                revision=self.revision,
-                trust_remote_code=True,
-            )
 
         self._model = model.to(dtype=torch_dtype).to(torch_device).eval()
         self._processor = processor
         self._torch = torch
         self._torch_device = torch_device
         self._torch_dtype = torch_dtype
+        LOGGER.info(
+            "Loaded MOSS model %s on %s (%s, attn=%s) in %.1fs",
+            self.model_name,
+            torch_device,
+            self.runtime.dtype,
+            chosen_attn,
+            time.monotonic() - load_started,
+        )
 
     def transcribe_chunk(
         self,
@@ -221,14 +270,15 @@ class MossHFBackend:
                 generation_config.max_new_tokens = int(max_new_tokens)
                 generation_config.do_sample = False
 
-                outputs = model.generate(
-                    input_ids=inputs["input_ids"],
-                    attention_mask=inputs["attention_mask"],
-                    input_features=inputs["input_features"],
-                    audio_feature_lengths=inputs["audio_feature_lengths"],
-                    audio_chunk_mapping=inputs["audio_chunk_mapping"],
-                    generation_config=generation_config,
-                )
+                with _suppress_moss_upstream_warnings():
+                    outputs = model.generate(
+                        input_ids=inputs["input_ids"],
+                        attention_mask=inputs["attention_mask"],
+                        input_features=inputs["input_features"],
+                        audio_feature_lengths=inputs["audio_feature_lengths"],
+                        audio_chunk_mapping=inputs["audio_chunk_mapping"],
+                        generation_config=generation_config,
+                    )
 
             generated_ids = outputs[0][prompt_len:]
             generated_tokens = int(generated_ids.numel())

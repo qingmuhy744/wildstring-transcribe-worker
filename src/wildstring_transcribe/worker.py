@@ -811,7 +811,23 @@ def process_claimed_job(
                 retryable=False,
             )
 
+        LOGGER.info(
+            "Claimed job %s (type=%s, episode=%s, fetch_mode=%s, duration=%s)",
+            job.job_id,
+            job.job_type,
+            job.episode_id or "-",
+            job.audio_fetch_mode,
+            f"{job.audio_duration_sec:.0f}s" if job.audio_duration_sec else "unknown",
+        )
+        dl_started = time.monotonic()
         download = client.download_audio_with_metadata(job, temp_dir)
+        LOGGER.info(
+            "Downloaded audio for job %s via %s (%.2f MiB in %.1fs)",
+            job.job_id,
+            download.audio_source,
+            download.downloaded_bytes / (1024 * 1024),
+            time.monotonic() - dl_started,
+        )
         reported_sha256 = download.sha256 if download.audio_source != "nas_compact" else None
 
         def on_progress(stage: str, chunk: int, total_chunks: int, elapsed_sec: float) -> None:
@@ -880,7 +896,17 @@ def process_claimed_job(
                 language=job.language,
                 extra_options=job.extra_options,
             )
-        return client.complete_job(job.job_id, payload)
+        result = client.complete_job(job.job_id, payload)
+        LOGGER.info(
+            "Completed job %s: segments=%d, clusters=%d, cue_seeds=%d, elapsed=%.1fs, rtf=%.2fx",
+            job.job_id,
+            len(payload.segments),
+            len(payload.cluster_embeddings),
+            len(payload.cue_seeds),
+            payload.metrics.elapsed_sec,
+            payload.metrics.realtime_factor,
+        )
+        return result
     except (WorkerAuthError, JobCancelledError):
         raise
     except Exception as exc:
@@ -966,6 +992,17 @@ def run_worker_loop(
             voiceprint_extractor.unload()
         models_active = False
 
+    LOGGER.info(
+        "Worker '%s' started (server=%s, job_types=%s, engine=%s, device=%s/%s, voiceprint=%s, poll=%.0fs)",
+        config.worker_name,
+        config.server_url,
+        ",".join(effective_job_types),
+        engine.engine_id if engine is not None else "none",
+        runtime.device,
+        runtime.dtype,
+        voiceprint_extractor.embedding_model_id if voiceprint_extractor is not None else "disabled",
+        config.poll_interval_sec,
+    )
     consecutive_claim_errors = 0
     try:
         while not stop.is_set():

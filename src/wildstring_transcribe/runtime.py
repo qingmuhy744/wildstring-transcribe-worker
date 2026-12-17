@@ -200,6 +200,18 @@ def default_cache_dir() -> Path:
     return Path.home() / ".cache" / "wildstring-transcribe"
 
 
+def default_config_dir() -> Path:
+    """Return user config root for worker.env, respecting XDG_CONFIG_HOME / APPDATA."""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata and appdata.strip():
+            return Path(appdata).expanduser() / "wildstring-transcribe"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg and xdg.strip():
+        return Path(xdg).expanduser() / "wildstring-transcribe"
+    return Path.home() / ".config" / "wildstring-transcribe"
+
+
 def resolve_model_source(
     explicit: str | None,
     *,

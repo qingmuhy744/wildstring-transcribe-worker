@@ -90,22 +90,29 @@ uv run wildstring-transcribe local podcast.mp3 \
 
 ### WildString Pull Worker
 
+Copy `.env.example` to `.env` (gitignored; restrict with `chmod 600 .env`) or `~/.config/wildstring-transcribe/worker.env` so tokens never appear in shell history:
+
+```bash
+cp .env.example .env
+chmod 600 .env
+# Edit WILDSTRING_SERVER_URL, WILDSTRING_WORKER_TOKEN, WILDSTRING_WORKER_NAME, ...
+```
+
+The CLI automatically loads `./.env` (fallback `~/.config/wildstring-transcribe/worker.env`) with precedence **CLI flags > shell env vars > `.env` > defaults** (override with `--env-file <path>` or disable with `--no-env-file`).
+
 Run once to drain a single queued job and exit:
 
 ```bash
-uv run wildstring-transcribe worker \
-  --server https://nas.example.com \
-  --token "<worker_token>" \
-  --once
+uv run wildstring-transcribe worker --once
 ```
 
-Run as a background daemon (or via environment variables `WILDSTRING_SERVER_URL` and `WILDSTRING_WORKER_TOKEN`):
+Run as a background daemon:
 
 ```bash
-export WILDSTRING_SERVER_URL="https://nas.example.com"
-export WILDSTRING_WORKER_TOKEN="<worker_token>"
-uv run wildstring-transcribe worker --poll-interval 30 --idle-unload-sec 120
+uv run wildstring-transcribe worker
 ```
+
+All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
 See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract.
 
