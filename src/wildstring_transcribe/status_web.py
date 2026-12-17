@@ -448,6 +448,10 @@ class WorkerStatusTracker:
         with self._lock:
             self._models_loaded = False
 
+    def set_idle_unload_sec(self, idle_unload_sec: float) -> None:
+        with self._lock:
+            self._idle_unload_sec = float(idle_unload_sec)
+
     def telemetry_state(self) -> tuple[bool, str | None]:
         """Return thread-safe ``(models_loaded, active_job_id)`` without touching HTTP state."""
         with self._lock:

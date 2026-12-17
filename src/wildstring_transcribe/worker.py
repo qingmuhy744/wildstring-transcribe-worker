@@ -1546,21 +1546,40 @@ def run_worker_loop(
     )
     if config.telemetry_enabled:
         warm_gpu_telemetry(runtime.device)
+
+    def _gpu_identity_ready(gpu: dict[str, Any] | None) -> bool:
+        if not runtime.device.startswith("cuda"):
+            return True
+        return bool(
+            isinstance(gpu, dict)
+            and isinstance(gpu.get("name"), str)
+            and gpu["name"].strip()
+            and isinstance(gpu.get("total_mib"), int)
+            and gpu["total_mib"] > 0
+        )
+
+    def _compute_fp_key(gpu: dict[str, Any] | None) -> str | None:
+        if not _gpu_identity_ready(gpu):
+            return None
+        hw_fp = HardwareFingerprint(
+            device=runtime.device,
+            gpu_name=str(gpu["name"]) if (gpu and gpu.get("name")) else None,
+            gpu_total_mib=(
+                int(gpu["total_mib"]) if (gpu and isinstance(gpu.get("total_mib"), int)) else None
+            ),
+            engine_id=engine.engine_id if engine is not None else None,
+            model_name=engine.model_name if engine is not None else None,
+            dtype=runtime.dtype,
+        )
+        return hw_fp.digest()
+
     initial_gpu = sample_gpu_telemetry(runtime.device) if config.telemetry_enabled else None
-    hw_fp = HardwareFingerprint(
-        device=runtime.device,
-        gpu_name=str(initial_gpu["name"]) if (initial_gpu and initial_gpu.get("name")) else None,
-        gpu_total_mib=(
-            int(initial_gpu["total_mib"])
-            if (initial_gpu and isinstance(initial_gpu.get("total_mib"), int))
-            else None
-        ),
-        engine_id=engine.engine_id if engine is not None else None,
-        model_name=engine.model_name if engine is not None else None,
-        dtype=runtime.dtype,
+    fp_key: str | None = _compute_fp_key(initial_gpu)
+    stored_profile = (
+        tuning_store.get_profile(fp_key)
+        if (tuning_store is not None and fp_key is not None)
+        else None
     )
-    fp_key = hw_fp.digest()
-    stored_profile = tuning_store.get_profile(fp_key) if tuning_store is not None else None
     field_sources = dict(config.tuning_field_sources or {})
     if config.tuning_field_sources is None:
         if config.chunk_target_sec is not None:
@@ -1578,7 +1597,7 @@ def run_worker_loop(
         vram_limit_mib=config.vram_limit_mib,
         wait_limit_sec=config.wait_limit_sec,
         field_sources=field_sources,
-        gpu_snapshot=initial_gpu,
+        gpu_snapshot=initial_gpu if fp_key is not None else None,
         profile=stored_profile,
     )
     for warn_msg in current_tuning.warnings:
@@ -1658,6 +1677,65 @@ def run_worker_loop(
         if (current_tuning.prefetch and not config.once and "transcribe" in effective_job_types)
         else None
     )
+
+    def _sync_tuning_runtime() -> None:
+        nonlocal prefetcher
+        capabilities["chunk_target_sec"] = current_tuning.chunk_target_sec
+        tracker.set_idle_unload_sec(current_tuning.idle_unload_sec)
+        want_prefetch = bool(
+            current_tuning.prefetch and not config.once and "transcribe" in effective_job_types
+        )
+        if want_prefetch and prefetcher is None:
+            prefetcher = _BoundedPrefetcher(
+                config,
+                client,
+                capabilities,
+                telemetry_provider=_telemetry_snapshot,
+            )
+        elif not want_prefetch and prefetcher is not None:
+            prefetcher.shutdown()
+            prefetcher = None
+
+    def _maybe_resolve_cuda_identity_at_boundary() -> None:
+        nonlocal fp_key, current_tuning
+        if (
+            fp_key is not None
+            or not runtime.device.startswith("cuda")
+            or not config.telemetry_enabled
+        ):
+            return
+        latest_gpu = sample_gpu_telemetry(runtime.device)
+        new_fp = _compute_fp_key(latest_gpu)
+        if new_fp is None:
+            return
+        fp_key = new_fp
+        prof = tuning_store.get_profile(fp_key) if tuning_store is not None else None
+        current_tuning = resolve_tuning(
+            mode=config.tuning_mode,
+            runtime=runtime,
+            requested_prefetch=config.enable_prefetch,
+            requested_idle_unload_sec=config.idle_unload_sec,
+            requested_chunk_target_sec=config.chunk_target_sec,
+            vram_limit_mib=config.vram_limit_mib,
+            wait_limit_sec=config.wait_limit_sec,
+            field_sources=field_sources,
+            gpu_snapshot=latest_gpu,
+            profile=prof,
+        )
+        for warn_msg in current_tuning.warnings:
+            LOGGER.warning("Local tuning notice: %s", warn_msg)
+        _sync_tuning_runtime()
+        LOGGER.info(
+            "Resolved CUDA hardware profile (%s, %s MiB) at job boundary: mode=%s, source=%s, chunk=%.0fs, idle_unload=%.0fs, prefetch=%s",
+            latest_gpu["name"] if latest_gpu else "unknown",
+            latest_gpu["total_mib"] if latest_gpu else "?",
+            current_tuning.mode,
+            current_tuning.source,
+            current_tuning.chunk_target_sec,
+            current_tuning.idle_unload_sec,
+            current_tuning.prefetch,
+        )
+
     status_log_handler: logging.Handler | None = None
     status_server: StatusWebServer | None = None
     if config.status_port > 0:
@@ -1714,6 +1792,7 @@ def run_worker_loop(
     consecutive_job_failures = 0
     try:
         while not stop.is_set():
+            _maybe_resolve_cuda_identity_at_boundary()
             if prefetcher is not None and prefetcher.fatal_error is not None:
                 raise prefetcher.fatal_error
 
@@ -1826,6 +1905,7 @@ def run_worker_loop(
                         outcome_sink=outcome_sink,
                     )
                     consecutive_job_failures = 0
+                    _maybe_resolve_cuda_identity_at_boundary()
                     current_tuning, degraded_now = record_job_outcome(
                         tuning_store,
                         fp_key,
@@ -1838,7 +1918,7 @@ def run_worker_loop(
                         peak_vram_mib=outcome_sink.get("peak_vram_mib"),
                     )
                     if degraded_now:
-                        capabilities["chunk_target_sec"] = current_tuning.chunk_target_sec
+                        _sync_tuning_runtime()
                         LOGGER.warning(
                             "Peak VRAM exceeded local vram_limit_mib=%s; applying conservative tuning between jobs (prefetch=%s, idle_unload=%.0fs, chunk=%.0fs)",
                             current_tuning.vram_limit_mib,
@@ -1857,6 +1937,7 @@ def run_worker_loop(
                     err_code, _ = _classify_job_error(exc)
                     if err_code == "inference_oom":
                         _unload_all()
+                        _maybe_resolve_cuda_identity_at_boundary()
                         current_tuning, _ = record_job_outcome(
                             tuning_store,
                             fp_key,
@@ -1865,7 +1946,7 @@ def run_worker_loop(
                             success=False,
                             oom=True,
                         )
-                        capabilities["chunk_target_sec"] = current_tuning.chunk_target_sec
+                        _sync_tuning_runtime()
                         LOGGER.warning(
                             "Degraded local tuning after OOM (prefetch=%s, idle_unload=%.0fs, chunk=%.0fs)",
                             current_tuning.prefetch,
