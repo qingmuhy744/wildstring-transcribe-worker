@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import threading
+import urllib.parse
 from pathlib import Path
 
 import httpx
@@ -425,7 +426,7 @@ def test_worker_audio_sha256_mismatch_falls_back_to_nas_compact(tmp_path: Path) 
     dl = worker_client.download_audio_with_metadata(job, tmp_path)
     assert dl.audio_source == "nas_compact"
     assert dl.downloaded_bytes == len(nas_compact_bytes)
-    assert any("cdn.example.com" in u for u in seen_urls)
+    assert any(urllib.parse.urlsplit(u).hostname == "cdn.example.com" for u in seen_urls)
     assert any("/audio?compact=1" in u for u in seen_urls)
 
     # Without NAS fallback, SHA mismatch raises structured audio_checksum_mismatch

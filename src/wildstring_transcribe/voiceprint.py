@@ -229,9 +229,11 @@ class VoiceprintBackend(Protocol):
         self,
         audio: np.ndarray,
         sample_rate: int = 16000,
-    ) -> np.ndarray | None: ...
+    ) -> np.ndarray | None:
+        raise NotImplementedError
 
-    def unload(self) -> None: ...
+    def unload(self) -> None:
+        raise NotImplementedError
 
 
 def _download_onnx_model(url: str, dest_path: Path, *, timeout: float = 120.0) -> Path:
