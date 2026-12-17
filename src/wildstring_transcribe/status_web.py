@@ -499,7 +499,7 @@ _DASHBOARD_HTML = """<!doctype html>
       color: var(--muted);
     }
     .metric { font-size: 20px; font-weight: 600; font-family: var(--mono); font-variant-numeric: tabular-nums; }
-    .sub { color: var(--muted); font-size: 12px; margin-top: 4px; font-family: var(--mono); word-break: break-all; }
+    .sub { color: var(--muted); font-size: 12px; margin-top: 4px; font-family: var(--mono); overflow-wrap: anywhere; }
     .bar { height: 8px; background: var(--bar-bg); border-radius: 999px; overflow: hidden; margin-top: 10px; }
     .bar-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.25s ease; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
@@ -524,7 +524,7 @@ _DASHBOARD_HTML = """<!doctype html>
       </div>
       <div class="controls">
         <span id="meta-line"></span>
-        <button id="toggle-btn" type="button">Pause</button>
+        <button id="toggle-btn" type="button">Pause refresh</button>
       </div>
     </header>
 
@@ -739,7 +739,7 @@ _DASHBOARD_HTML = """<!doctype html>
 
     $("toggle-btn").addEventListener("click", () => {
       paused = !paused;
-      $("toggle-btn").textContent = paused ? "Resume" : "Pause";
+      $("toggle-btn").textContent = paused ? "Resume refresh" : "Pause refresh";
       if (!paused) refresh();
     });
 
