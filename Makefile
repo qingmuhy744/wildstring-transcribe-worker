@@ -29,10 +29,10 @@ check-env: ## Print device, ffmpeg, module, and model cache diagnostics
 	$(RUN) wildstring-transcribe check
 
 worker: ## Run GPU worker daemon with local status web UI (override STATUS_HOST/STATUS_PORT)
-	$(UV) run --frozen --extra all wildstring-transcribe worker $(STATUS_ARGS)
+	$(UV) run --frozen --extra all --extra lyrics-align wildstring-transcribe worker $(STATUS_ARGS)
 
 worker-once: ## Drain at most one queued job and exit
-	$(UV) run --frozen --extra all wildstring-transcribe worker --once
+	$(UV) run --frozen --extra all --extra lyrics-align wildstring-transcribe worker --once
 
 worker-voiceprint: ## Run lightweight CPU voiceprint_only worker with status web UI
 	$(UV) run --frozen --extra voiceprint-onnx wildstring-transcribe worker --job-types voiceprint_only $(STATUS_ARGS)

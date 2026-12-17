@@ -140,7 +140,7 @@ class WorkerConfig:
     overlap_sec: float = 15.0
     chunk_target_sec: float | None = None
     max_audio_bytes: int = MAX_AUDIO_BYTES
-    job_types: tuple[str, ...] = ("transcribe", "voiceprint_only")
+    job_types: tuple[str, ...] = ("transcribe", "voiceprint_only", "lyrics_align")
     status_host: str = "127.0.0.1"
     status_port: int = 0
     enable_after_chunk: bool = True

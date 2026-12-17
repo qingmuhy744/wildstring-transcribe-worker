@@ -37,8 +37,12 @@ def test_cli_check(capsys) -> None:
 
 
 def test_cli_parse_job_types() -> None:
-    assert cli._parse_job_types("auto", no_voiceprint=False) == ("transcribe", "voiceprint_only")
-    assert cli._parse_job_types("auto", no_voiceprint=True) == ("transcribe",)
+    assert cli._parse_job_types("auto", no_voiceprint=False) == (
+        "transcribe",
+        "voiceprint_only",
+        "lyrics_align",
+    )
+    assert cli._parse_job_types("auto", no_voiceprint=True) == ("transcribe", "lyrics_align")
     assert cli._parse_job_types("voiceprint_only", no_voiceprint=False) == ("voiceprint_only",)
     with pytest.raises(SystemExit):
         cli._parse_job_types("voiceprint_only", no_voiceprint=True)
@@ -269,6 +273,45 @@ def test_moss_upstream_warning_and_log_filter() -> None:
             )
             warnings.warn("Keep unrelated future warning", FutureWarning, stacklevel=2)
     assert [str(item.message) for item in caught] == ["Keep unrelated future warning"]
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_default_worker_only_claims_lyrics_with_dependencies(monkeypatch, installed):
+    monkeypatch.delenv("WILDSTRING_WORKER_JOB_TYPES", raising=False)
+    monkeypatch.delenv("WILDSTRING_NO_VOICEPRINT", raising=False)
+    monkeypatch.setattr(cli, "_build_backends", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        cli.importlib.util,
+        "find_spec",
+        lambda name: None if name == "demucs" and not installed else True,
+    )
+
+    def check(config, *args, **kwargs):
+        assert config.job_types == (
+            ("transcribe", "voiceprint_only", "lyrics_align")
+            if installed
+            else ("transcribe", "voiceprint_only")
+        )
+        assert (kwargs["lyrics_aligner"] is not None) == installed
+        return 0
+
+    monkeypatch.setattr(cli, "run_worker_loop", check)
+    assert (
+        cli.main(
+            [
+                "--no-env-file",
+                "worker",
+                "--server",
+                "https://nas.example.com",
+                "--token",
+                "test",
+                "--device",
+                "cpu",
+                "--once",
+            ]
+        )
+        == 0
+    )
 
 
 def test_cli_worker_flags_and_426_exit_code(monkeypatch, capsys) -> None:

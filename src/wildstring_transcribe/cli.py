@@ -279,7 +279,11 @@ def _parse_formats(raw: str) -> list[str]:
 
 def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]:
     if not raw or raw.strip().lower() == "auto":
-        return ("transcribe",) if no_voiceprint else ("transcribe", "voiceprint_only")
+        return (
+            ("transcribe", "lyrics_align")
+            if no_voiceprint
+            else ("transcribe", "voiceprint_only", "lyrics_align")
+        )
     valid = {"transcribe", "voiceprint_only", "lyrics_align"}
     chosen: list[str] = []
     for part in raw.split(","):
@@ -469,7 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument(
         "--job-types",
         default=_env_str("WILDSTRING_WORKER_JOB_TYPES", "auto"),
-        help="Comma-separated job types to claim: auto, transcribe, voiceprint_only, lyrics_align.",
+        help="Default auto enables transcribe, voiceprint_only and lyrics_align when installed. Pass a comma-separated list to restrict jobs.",
     )
     worker_p.add_argument(
         "--poll-interval",
@@ -950,6 +954,18 @@ def _cmd_worker(
         raise SystemExit("--token (or WILDSTRING_WORKER_TOKEN) is required for worker mode")
 
     job_types = _parse_job_types(args.job_types, no_voiceprint=args.no_voiceprint)
+    # Lightweight remote-ASR installs must not claim songs they cannot process.
+    if args.job_types.strip().lower() == "auto":
+        modules = ["torch", "torchaudio", "transformers", "pypinyin"]
+        if args.lyrics_separator == "demucs":
+            modules.append("demucs")
+        missing = [name for name in modules if importlib.util.find_spec(name) is None]
+        if missing:
+            LOGGER.warning(
+                "Skipping lyrics_align (missing %s). Install the lyrics-align extra.",
+                ", ".join(missing),
+            )
+            job_types = tuple(job for job in job_types if job != "lyrics_align")
     need_engine = "transcribe" in job_types
     need_lyrics = "lyrics_align" in job_types
     runtime = resolve_runtime(

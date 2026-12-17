@@ -18,7 +18,7 @@ python -m pip install './wildstring_transcribe_worker-0.1.0-py3-none-any.whl[all
 wildstring-transcribe check
 ```
 
-The wheel does not bundle model weights, FFmpeg or GPU drivers. Use the source archive for the `uv` and Makefile examples below. To align music, enable `lyrics_align` on the node and grant it access to the music library in WildString.
+The wheel does not bundle model weights, FFmpeg or GPU drivers. Use the source archive for the `uv` and Makefile examples below. For lyrics, grant the node access to the target music library in WildString.
 
 ## Prerequisites
 
@@ -33,13 +33,13 @@ The wheel does not bundle model weights, FFmpeg or GPU drivers. Use the source a
 Install core dependencies + ML extras (PyTorch CUDA wheels matching your driver, e.g. `cu128`/`cu130` for RTX 50-series):
 
 ```bash
-uv sync --extra all
+uv sync --extra all --extra lyrics-align
 ```
 
 ### 2. macOS (Apple Silicon M1/M2/M3/M4 MPS)
 
 ```bash
-uv sync --extra all
+uv sync --extra all --extra lyrics-align
 ```
 
 Runtime automatically selects `mps`, `float16`, `270s` chunks, and lightweight ONNX CPU (`campplus-onnx`, 27 MB model, ~260 MB RSS), keeping unified memory under ~3.5 GB.
@@ -126,6 +126,8 @@ chmod 600 .env
 
 The CLI automatically loads `./.env` (fallback `~/.config/wildstring-transcribe/worker.env`) with precedence **CLI flags > shell env vars > `.env` > defaults** (override with `--env-file <path>` or disable with `--no-env-file`).
 
+By default, `make worker` and `make worker-once` enable transcription, voiceprints, and lyrics alignment. The CLI defaults to `--job-types auto` and skips lyrics when optional modules are missing. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
+
 Run once to drain a single queued job and exit:
 
 ```bash
@@ -147,7 +149,7 @@ make worker
 # Expose over Tailscale / LAN (override host/port via Makefile or CLI flags)
 make worker STATUS_HOST=0.0.0.0 STATUS_PORT=8765
 # or directly:
-uv run --extra all wildstring-transcribe worker --status-host 0.0.0.0 --status-port 8765
+uv run --extra all --extra lyrics-align wildstring-transcribe worker --status-host 0.0.0.0 --status-port 8765
 ```
 
 All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_TUNING_MODE`, `WILDSTRING_TUNING_PREFERENCE`, `WILDSTRING_VRAM_LIMIT_MIB`, `WILDSTRING_WAIT_LIMIT_SEC`, `WILDSTRING_WORKER_PREFETCH` / `--prefetch` / `--no-prefetch`, `WILDSTRING_DISABLE_VOCAL_CACHE`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
