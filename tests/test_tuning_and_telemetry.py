@@ -533,3 +533,231 @@ def test_worker_claim_and_progress_send_top_level_telemetry_without_status_web(
     assert len(saved["profiles"]) == 1
     prof = next(iter(saved["profiles"].values()))
     assert prof["by_job_type"]["transcribe"]["samples"] == 1
+
+
+def test_cuda_cold_start_defers_fingerprint_and_recomputes_at_next_job_boundary(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "tuning_profiles.json"
+    store = TuningProfileStore(store_path)
+
+    # Pre-seed separate profiles for Card A (RTX 5060) and Card B (RTX 5090)
+    fp_5060 = HardwareFingerprint(
+        device="cuda:0",
+        gpu_name="NVIDIA GeForce RTX 5060 Laptop GPU",
+        gpu_total_mib=8151,
+        engine_id="stub",
+        model_name="stub-moss",
+        dtype="bfloat16",
+    ).digest()
+    fp_5090 = HardwareFingerprint(
+        device="cuda:0",
+        gpu_name="NVIDIA GeForce RTX 5090",
+        gpu_total_mib=32768,
+        engine_id="stub",
+        model_name="stub-moss",
+        dtype="bfloat16",
+    ).digest()
+    store.save_profile(
+        fp_5060,
+        {
+            "last_good": {
+                "prefetch": True,
+                "idle_unload_sec": 180.0,
+                "chunk_target_sec": 300.0,
+            },
+            "by_job_type": {},
+            "updated_at": 100.0,
+        },
+    )
+    store.save_profile(
+        fp_5090,
+        {
+            "last_good": {
+                "prefetch": True,
+                "idle_unload_sec": 300.0,
+                "chunk_target_sec": 540.0,
+            },
+            "by_job_type": {},
+            "updated_at": 100.0,
+        },
+    )
+
+    # Simulate non-blocking cold start: GPU telemetry is None on poll 1, then arrives before poll 2
+    gpu_state: dict[str, dict | None] = {"value": None}
+    monkeypatch.setattr("wildstring_transcribe.worker.warm_gpu_telemetry", lambda _dev: None)
+    monkeypatch.setattr(
+        "wildstring_transcribe.worker.sample_gpu_telemetry",
+        lambda _dev: dict(gpu_state["value"]) if gpu_state["value"] is not None else None,
+    )
+    monkeypatch.setattr(
+        "wildstring_transcribe.tuning.sample_gpu_telemetry",
+        lambda _dev: dict(gpu_state["value"]) if gpu_state["value"] is not None else None,
+    )
+
+    claim_bodies: list[dict] = []
+    stop_event = threading.Event()
+    pod_wav = _wav_bytes(2.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/claim"):
+            body = json.loads(request.read().decode("utf-8"))
+            claim_bodies.append(body)
+            if len(claim_bodies) == 1:
+                # GPU telemetry finishes warming up in background AFTER poll 1!
+                # RTX 5060 with another app using 5000 MiB -> only 3151 MiB free (< 4096)
+                gpu_state["value"] = {
+                    "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+                    "utilization_pct": 15,
+                    "used_mib": 5000,
+                    "total_mib": 8151,
+                    "temperature_c": 48,
+                }
+                return httpx.Response(204)
+            if len(claim_bodies) == 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-cuda-1",
+                        "episode_id": "ep-cuda-1",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-cuda-1/audio",
+                    },
+                )
+            stop_event.set()
+            return httpx.Response(204)
+        if path.endswith("/audio"):
+            return httpx.Response(200, content=pod_wav, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress"):
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/complete"):
+            stop_event.set()
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _StubCudaEngine:
+        backend_name = "stub"
+        model_name = "stub-moss"
+
+        def transcribe_chunk(self, _audio_path: Path, *, prompt: str, max_new_tokens: int):
+            _ = (prompt, max_new_tokens)
+            text = "[0.2][S01]冷启动验证。[1.5]"
+            return ChunkTranscriptionOutput(
+                text=text,
+                segments=parse_transcript(text),
+                prompt_tokens=10,
+                generated_tokens=20,
+                wall_sec=0.02,
+            )
+
+        def unload(self) -> None:
+            return None
+
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-cuda",
+        once=False,
+        poll_interval_sec=0.01,
+        job_types=("transcribe",),
+        tuning_mode="bounded",
+        vram_limit_mib=7000,
+        tuning_field_sources={"tuning_mode": "cli", "vram_limit_mib": "env"},
+        tuning_profile_path=store_path,
+    )
+    client = WildStringWorkerClient(
+        cfg.server_url,
+        cfg.token,
+        cfg.worker_name,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _StubCudaEngine(),
+        WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda"),
+        stop_event=stop_event,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc == 0
+    assert len(claim_bodies) == 2
+
+    # Poll 1 (cold start, GPU=None): conservative default, no gpu field, no unknown-card profile read
+    c1 = claim_bodies[0]
+    assert "gpu" not in c1["telemetry"]
+    assert c1["capabilities"]["chunk_target_sec"] == 540.0
+    assert c1["telemetry"]["tuning"]["chunk_target_sec"] == 540.0
+
+    # Poll 2 (safe job boundary after GPU name+total_mib arrived):
+    # - Matched RTX 5060 profile (chunk=300s, NOT 5090's 540s!)
+    # - Applied bounded tight-VRAM rule (only 3151 MiB free -> prefetch=False, idle_unload_sec=60s!)
+    c2 = claim_bodies[1]
+    assert c2["telemetry"]["gpu"]["name"] == "NVIDIA GeForce RTX 5060 Laptop GPU"
+    assert c2["telemetry"]["gpu"]["total_mib"] == 8151
+    assert c2["capabilities"]["chunk_target_sec"] == 300.0
+    assert c2["telemetry"]["tuning"]["chunk_target_sec"] == 300.0
+    assert c2["telemetry"]["tuning"]["prefetch"] is False
+    assert c2["telemetry"]["tuning"]["idle_unload_sec"] == 60.0
+
+    # Store contains ONLY the 2 real card fingerprints (zero generic unknown-card profile!)
+    saved = json.loads(store_path.read_text(encoding="utf-8"))
+    assert set(saved["profiles"].keys()) == {fp_5060, fp_5090}
+    assert saved["profiles"][fp_5060]["by_job_type"]["transcribe"]["samples"] == 1
+
+    # Also verify broken sensor (CUDA with GPU always None) NEVER writes a generic unknown-card profile
+    unknown_store_path = tmp_path / "unknown_only.json"
+    gpu_state["value"] = None
+    served_once = False
+
+    def handler_no_sensor(request: httpx.Request) -> httpx.Response:
+        nonlocal served_once
+        path = request.url.path
+        if path.endswith("/claim"):
+            if not served_once:
+                served_once = True
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-nosensor",
+                        "episode_id": "ep-nosensor",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-nosensor/audio",
+                    },
+                )
+            return httpx.Response(204)
+        if path.endswith("/audio"):
+            return httpx.Response(200, content=pod_wav, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress") or path.endswith("/complete"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    cfg_ns = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-nosensor",
+        once=True,
+        job_types=("transcribe",),
+        tuning_mode="bounded",
+        vram_limit_mib=6144,
+        tuning_profile_path=unknown_store_path,
+    )
+    client_ns = WildStringWorkerClient(
+        cfg_ns.server_url,
+        cfg_ns.token,
+        cfg_ns.worker_name,
+        client=httpx.Client(transport=httpx.MockTransport(handler_no_sensor)),
+    )
+    assert (
+        run_worker_loop(
+            cfg_ns,
+            client_ns,
+            _StubCudaEngine(),
+            WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda"),
+        )
+        == 0
+    )
+    assert not unknown_store_path.exists()
