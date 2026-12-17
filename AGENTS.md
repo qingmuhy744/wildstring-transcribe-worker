@@ -6,7 +6,7 @@
   - `ffmpeg` 静音切分与 16 kHz WAV 归一化；
   - `MOSS-Transcribe-Diarize`（Hugging Face CUDA / MPS / CPU 与远端 vLLM）分片推理与重叠接缝去重；
   - `3D-Speaker CAM++ zh-cn` ONNX（`sherpa-onnx` 默认 192 维轻量提取，零 PyTorch；可选 `WeSpeaker ResNet34-LM` 256 维与 `SpeechBrain ECAPA` 兼容后端）簇质心与单句 Cue 声纹种子提取。
-- Worker 保持无状态：不存数据库、不配云端 LLM Key；跨期声纹比对、Show Notes 同音字回正与语义校对护栏归属 WildString 服务端，协议见 [docs/worker-protocol-v2.md](docs/worker-protocol-v2.md)。
+- Worker 保持无状态：不存数据库、不配云端 LLM Key；跨期声纹比对、Show Notes 同音字回正与语义校对护栏归属 WildString 服务端，协议见 [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md)。
 - 本地 `segments.json` 输出严格保持 WildString Web/Android 播放器兼容（`[{start, end, speaker, text}]`，`start >= 0`、`end > start`、非空文本、按 `start` 升序）。
 
 ## 2. 环境与常用命令
@@ -29,4 +29,4 @@
 
 - PR 使用 GitHub **Rebase and merge**（`gh pr merge --rebase`），提交信息使用 Conventional Commits（如 `feat(...):`、`fix(...):`、`docs:`、`test:`、`chore:`）。
 - 提交说明最后一段不要写 `Co-Authored-By:`，`commit-msg` 钩子会拦截该行。
-- 仅将实际运行并通过的命令与测试结果写为已验证；修改协议或配置时同步更新 `docs/worker-protocol-v2.md` 与 `README.md`。
+- 仅将实际运行并通过的命令与测试结果写为已验证；修改协议或配置时同步更新 `docs/worker-protocol-v1.md` 与 `README.md`。

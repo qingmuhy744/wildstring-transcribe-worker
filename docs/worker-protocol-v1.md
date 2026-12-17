@@ -1,8 +1,8 @@
-# WildString Transcription Worker Protocol (v2)
+# WildString Transcription Worker Protocol v1
 
-`PROTOCOL_VERSION = 2`
+`PROTOCOL_VERSION = 1`
 
-> **Protocol v2 cutover**: Workers send `X-WildString-Worker-Protocol: 2` and `"protocol_version": 2` on `claim` and `complete`, while retaining the existing `/api/v1/podcasts/transcription-jobs/...` HTTP routes. Legacy v1 compatibility flags (such as `supports_prefetch`) are removed; HTTP `426 Upgrade Required` is treated as a fatal protocol mismatch that stops the worker immediately (CLI exit code `3`).
+> **Strict Protocol v1**: Workers send `X-WildString-Worker-Protocol: 1` and `"protocol_version": 1` on `claim` and `complete` against `/api/v1/podcasts/transcription-jobs/...`. Only protocol version `1` is accepted (no legacy compatibility flags such as `supports_prefetch`); HTTP `426 Upgrade Required` is treated as a fatal protocol mismatch that stops the worker immediately (CLI exit code `3`).
 
 This document defines the HTTP pull contract between stateless compute nodes (`wildstring-transcribe worker`) and the WildString NAS server, as well as the model-agnostic transcript payload shared with cloud-ASR executors (such as Google Gemini Audio or Cloud Speech-to-Text).
 
@@ -10,7 +10,7 @@ This document defines the HTTP pull contract between stateless compute nodes (`w
 
 - **Worker (Compute Node: Linux/Windows CUDA, macOS Apple Silicon MPS, remote vLLM, or standalone NAS lightweight CPU container)**
   - Stateless; holds no database, no LLM API keys, and no user credentials.
-  - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v2 payload**.
+  - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v1 payload**.
   - Supports both full `transcribe` jobs (ASR + diarization + optional voiceprints) and lightweight `voiceprint_only` jobs (extracting cluster centroids and cue seeds over pre-transcribed `input_segments`, e.g. in a dedicated NAS worker container after cloud ASR).
   - Pulls queued jobs matching its advertised `capabilities`, downloads audio (direct RSS source with `audio_sha256` / duration DAI check first, compact/original NAS audio fallback), normalizes to 16 kHz mono WAV, runs the selected pipeline, and submits standardized results with idempotent retries.
 - **WildString Server (NAS)**
@@ -24,7 +24,7 @@ Every worker request to WildString MUST include:
 
 ```http
 Authorization: Bearer <worker_token>
-X-WildString-Worker-Protocol: 2
+X-WildString-Worker-Protocol: 1
 ```
 
 - Worker tokens are scoped solely to transcription job lifecycle endpoints and job-scoped audio fallback downloads (`GET /api/v1/podcasts/transcription-jobs/{job_id}/audio`).
@@ -42,7 +42,7 @@ Request:
 ```json
 {
   "worker_name": "company-pc",
-  "protocol_version": 2,
+  "protocol_version": 1,
   "capabilities": {
     "job_types": ["transcribe", "voiceprint_only", "lyrics_align"],
     "engines": ["moss-hf"],
@@ -207,7 +207,7 @@ Headers include `Idempotency-Key: {job_id}:complete:{worker_name}`. Workers retr
 Request:
 ```json
 {
-  "protocol_version": 2,
+  "protocol_version": 1,
   "job_type": "transcribe",
   "worker_name": "company-pc",
   "transcription_model": "OpenMOSS-Team/MOSS-Transcribe-Diarize",
@@ -311,10 +311,10 @@ Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`
 Workers started with `--job-types ...,lyrics_align` advertise `"lyrics_align"` in `capabilities.job_types` (plus `capabilities.lyrics_align = true`, `lyrics_aligner`, `lyrics_separator`, and `after_chunk: true` when paired with `transcribe`).
 
 Claim payload fields for `job_type = "lyrics_align"`:
-- `track_id` (required in v2; fallback `episode_id`): target track identifier.
+- `track_id` (required; fallback `episode_id`): target track identifier.
 - `audio_fetch_mode`: `"nas_only"` with `nas_audio_url` (song audio stream).
 - `lyrics_text` (required): pure sung lyrics per line (or millisecond-timed LRC per line in `calibrate` mode).
-- `lyrics_line_ids`: `string[]` (strict 1:1 line IDs in v2). When provided, the server has already stripped non-sung credits and translations; the worker **strictly preserves** exact line count, input order, verbatim text, identical-timestamp lines (in `calibrate` mode), and repeated choruses without metadata filtering, re-sorting, or translation guessing. Count mismatch fails non-retryably with `error_code = "invalid_lyrics_line_ids"`.
+- `lyrics_line_ids`: `string[]` (strict 1:1 line IDs). When provided, the server has already stripped non-sung credits and translations; the worker **strictly preserves** exact line count, input order, verbatim text, identical-timestamp lines (in `calibrate` mode), and repeated choruses without metadata filtering, re-sorting, or translation guessing. Count mismatch fails non-retryably with `error_code = "invalid_lyrics_line_ids"`.
 - `lyrics_mode`: `"align"` (default) or `"calibrate"`.
 - `lyrics_bilingual_interleaved`: `bool` (optional, default `false`, ignored when `lyrics_line_ids` is set).
 - `lyrics_lead_ms`: `int` (optional visual lead-in offset in ms, default `0`).

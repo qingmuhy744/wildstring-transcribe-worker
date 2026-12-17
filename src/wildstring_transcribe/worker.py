@@ -1592,13 +1592,21 @@ def run_worker_loop(
         )
         return hw_fp.digest()
 
-    initial_gpu = sample_gpu_telemetry(runtime.device) if config.telemetry_enabled else None
-    fp_key: str | None = _compute_fp_key(initial_gpu)
-    stored_profile = (
-        tuning_store.get_profile(fp_key)
-        if (tuning_store is not None and fp_key is not None)
+    vocal_cache = (
+        VocalStemCache(cache_dir=config.vocal_cache_dir)
+        if (
+            config.vocal_cache_enabled
+            and "lyrics_align" in effective_job_types
+            and lyrics_aligner is not None
+        )
         else None
     )
+    prefetch_capable = bool(not config.once and "transcribe" in effective_job_types)
+    effective_vocal_cache_enabled = vocal_cache is not None
+    in_memory_profile: dict[str, Any] = {"by_job_type": {}}
+
+    initial_gpu = sample_gpu_telemetry(runtime.device) if config.telemetry_enabled else None
+    fp_key: str | None = _compute_fp_key(initial_gpu)
     field_sources = dict(config.tuning_field_sources or {})
     if config.tuning_field_sources is None:
         if config.chunk_target_sec is not None:
@@ -1607,21 +1615,48 @@ def run_worker_loop(
             field_sources.setdefault("prefetch", "cli")
         if config.idle_unload_sec != 120.0:
             field_sources.setdefault("idle_unload_sec", "cli")
-    current_tuning: ResolvedTuning = resolve_tuning(
-        mode=config.tuning_mode,
-        preference=config.tuning_preference,
-        runtime=runtime,
-        requested_prefetch=config.enable_prefetch,
-        requested_idle_unload_sec=config.idle_unload_sec,
-        requested_chunk_target_sec=config.chunk_target_sec,
-        vocal_cache_enabled=config.vocal_cache_enabled,
-        vram_limit_mib=config.vram_limit_mib,
-        wait_limit_sec=config.wait_limit_sec,
-        engine_id=engine.engine_id if engine is not None else None,
-        field_sources=field_sources,
-        gpu_snapshot=initial_gpu if fp_key is not None else None,
-        profile=stored_profile,
-    )
+
+    def _active_profile() -> dict[str, Any] | None:
+        if tuning_store is not None and fp_key is not None:
+            stored = tuning_store.get_profile(fp_key)
+            if in_memory_profile.get("degraded"):
+                merged = dict(stored) if isinstance(stored, dict) else {"by_job_type": {}}
+                merged["degraded"] = True
+                if "degraded_chunk_cap_sec" in in_memory_profile:
+                    prev_cap = merged.get("degraded_chunk_cap_sec")
+                    mem_cap = float(in_memory_profile["degraded_chunk_cap_sec"])
+                    merged["degraded_chunk_cap_sec"] = (
+                        min(float(prev_cap), mem_cap)
+                        if isinstance(prev_cap, (int, float))
+                        else mem_cap
+                    )
+                return merged
+            return stored
+        return (
+            in_memory_profile
+            if (in_memory_profile.get("degraded") or in_memory_profile.get("by_job_type"))
+            else None
+        )
+
+    def _resolve_current_tuning(gpu_snap: dict[str, Any] | None) -> ResolvedTuning:
+        return resolve_tuning(
+            mode=config.tuning_mode,
+            preference=config.tuning_preference,
+            runtime=runtime,
+            requested_prefetch=config.enable_prefetch,
+            requested_idle_unload_sec=config.idle_unload_sec,
+            requested_chunk_target_sec=config.chunk_target_sec,
+            prefetch_capable=prefetch_capable,
+            vocal_cache_enabled=effective_vocal_cache_enabled,
+            vram_limit_mib=config.vram_limit_mib,
+            wait_limit_sec=config.wait_limit_sec,
+            engine_id=engine.engine_id if engine is not None else None,
+            field_sources=field_sources,
+            gpu_snapshot=gpu_snap if fp_key is not None else None,
+            profile=_active_profile(),
+        )
+
+    current_tuning: ResolvedTuning = _resolve_current_tuning(initial_gpu)
     for warn_msg in current_tuning.warnings:
         LOGGER.warning("Local tuning notice: %s", warn_msg)
 
@@ -1653,12 +1688,6 @@ def run_worker_loop(
     }
     if can_after_chunk:
         capabilities["after_chunk"] = True
-
-    vocal_cache = (
-        VocalStemCache(cache_dir=config.vocal_cache_dir)
-        if (config.vocal_cache_enabled and lyrics_aligner is not None)
-        else None
-    )
 
     last_active = time.monotonic()
     models_active = False
@@ -1696,7 +1725,7 @@ def run_worker_loop(
             capabilities,
             telemetry_provider=_telemetry_snapshot,
         )
-        if (current_tuning.prefetch and not config.once and "transcribe" in effective_job_types)
+        if (current_tuning.prefetch and prefetch_capable)
         else None
     )
 
@@ -1704,9 +1733,7 @@ def run_worker_loop(
         nonlocal prefetcher
         capabilities["chunk_target_sec"] = current_tuning.chunk_target_sec
         tracker.set_idle_unload_sec(current_tuning.idle_unload_sec)
-        want_prefetch = bool(
-            current_tuning.prefetch and not config.once and "transcribe" in effective_job_types
-        )
+        want_prefetch = bool(current_tuning.prefetch and prefetch_capable)
         if want_prefetch:
             if prefetcher is None:
                 prefetcher = _BoundedPrefetcher(
@@ -1732,11 +1759,6 @@ def run_worker_loop(
                 fp_key = new_fp
                 resolved_now = True
 
-        prof = (
-            tuning_store.get_profile(fp_key)
-            if (tuning_store is not None and fp_key is not None)
-            else None
-        )
         prev_tuple = (
             current_tuning.strategy,
             current_tuning.chunk_target_sec,
@@ -1744,21 +1766,7 @@ def run_worker_loop(
             current_tuning.idle_unload_sec,
             current_tuning.source,
         )
-        current_tuning = resolve_tuning(
-            mode=config.tuning_mode,
-            preference=config.tuning_preference,
-            runtime=runtime,
-            requested_prefetch=config.enable_prefetch,
-            requested_idle_unload_sec=config.idle_unload_sec,
-            requested_chunk_target_sec=config.chunk_target_sec,
-            vocal_cache_enabled=config.vocal_cache_enabled,
-            vram_limit_mib=config.vram_limit_mib,
-            wait_limit_sec=config.wait_limit_sec,
-            engine_id=engine.engine_id if engine is not None else None,
-            field_sources=field_sources,
-            gpu_snapshot=latest_gpu if fp_key is not None else None,
-            profile=prof,
-        )
+        current_tuning = _resolve_current_tuning(latest_gpu)
         _sync_tuning_runtime()
         new_tuple = (
             current_tuning.strategy,
@@ -1962,7 +1970,11 @@ def run_worker_loop(
                         wall_sec=outcome_sink.get("wall_sec"),
                         download_sec=outcome_sink.get("download_sec"),
                         peak_vram_mib=outcome_sink.get("peak_vram_mib"),
+                        in_memory_profile=in_memory_profile,
                     )
+                    if not degraded_now and job.job_type == "transcribe":
+                        in_memory_profile["degraded"] = False
+                        in_memory_profile.pop("degraded_chunk_cap_sec", None)
                     if degraded_now:
                         _sync_tuning_runtime()
                         LOGGER.warning(
@@ -1992,6 +2004,7 @@ def run_worker_loop(
                             job_type=job.job_type,
                             success=False,
                             oom=True,
+                            in_memory_profile=in_memory_profile,
                         )
                         _sync_tuning_runtime()
                         LOGGER.warning(

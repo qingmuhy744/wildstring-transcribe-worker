@@ -105,7 +105,7 @@ def test_worker_cdn_success_never_sends_auth() -> None:
                 headers={"Content-Type": "audio/wav"},
             )
         assert auth == "Bearer secret-tok"
-        assert request.headers.get("x-wildstring-worker-protocol") == "2"
+        assert request.headers.get("x-wildstring-worker-protocol") == "1"
 
         if request.url.path == "/api/v1/podcasts/transcription-jobs/claim":
             return httpx.Response(
@@ -148,7 +148,7 @@ def test_worker_cdn_success_never_sends_auth() -> None:
     assert transcriber.unloaded >= 1
     assert len(completed_bodies) == 1
     body = completed_bodies[0]
-    assert body["protocol_version"] == 2
+    assert body["protocol_version"] == 1
     assert body["worker_name"] == "pc"
     assert body["metrics"]["audio_source"] == "rss_direct"
     assert body["metrics"]["downloaded_bytes"] == len(audio_bytes)
@@ -598,7 +598,7 @@ def test_complete_retries_on_429_and_503_with_idempotency_key() -> None:
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     payload = CompletePayload(
-        protocol_version=2,
+        protocol_version=1,
         transcription_model="stub",
         embedding_model=None,
         segments=[],
@@ -749,31 +749,31 @@ def test_worker_rejects_truncated_audio_and_blocks_ssrf_redirects(tmp_path: Path
     assert fail_bodies[0]["retryable"] is True
 
 
-def test_protocol_v2_426_upgrade_required_stops_immediately() -> None:
+def test_protocol_v1_426_upgrade_required_stops_immediately() -> None:
     claim_calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal claim_calls
-        assert request.headers.get("x-wildstring-worker-protocol") == "2"
+        assert request.headers.get("x-wildstring-worker-protocol") == "1"
         if request.url.path.endswith("/claim"):
             claim_calls += 1
             body = json.loads(request.read().decode("utf-8"))
-            assert body["protocol_version"] == 2
+            assert body["protocol_version"] == 1
             assert "supports_prefetch" not in body["capabilities"]
-            return httpx.Response(426, text="Worker protocol v2 required")
+            return httpx.Response(426, text="Worker protocol v1 required")
         return httpx.Response(426, text="Upgrade Required")
 
     client = WildStringWorkerClient(
         "https://nas.example.com",
         "tok",
-        "pc-v2",
+        "pc-v1",
         retry_max_attempts=3,
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     cfg = WorkerConfig(
         server_url="https://nas.example.com",
         token="tok",
-        worker_name="pc-v2",
+        worker_name="pc-v1",
         once=False,
         poll_interval_sec=0.1,
     )
@@ -789,7 +789,7 @@ def test_protocol_v2_426_upgrade_required_stops_immediately() -> None:
             "job-1", stage="transcribing", chunk=1, total_chunks=2, elapsed_sec=1.0
         )
     payload = CompletePayload(
-        protocol_version=2,
+        protocol_version=1,
         transcription_model="stub",
         embedding_model=None,
         segments=[],
@@ -807,7 +807,7 @@ def test_protocol_v2_426_upgrade_required_stops_immediately() -> None:
             embedding_model=None,
             peak_vram_mib=None,
         ),
-        worker_name="pc-v2",
+        worker_name="pc-v1",
     )
     with pytest.raises(WorkerProtocolUpgradeError):
         client.complete_job("job-1", payload)

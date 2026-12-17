@@ -1,4 +1,4 @@
-"""Tests for Protocol v2 whitelisted telemetry and local hardware tuning policies."""
+"""Tests for Protocol v1 whitelisted telemetry and local hardware tuning policies."""
 
 from __future__ import annotations
 
@@ -367,11 +367,280 @@ def test_tuning_preferences_rtx5060_auto_wait_limit_and_no_last_good_lockin(
         requested_idle_unload_sec=120.0,
         requested_chunk_target_sec=240.0,
         field_sources={"chunk_target_sec": "cli", "tuning_preference": "cli"},
+        engine_id="moss-hf",
         gpu_snapshot=rtx5060,
     )
     assert t_custom.strategy == "custom"
     assert t_custom.chunk_target_sec == 240.0
     assert t_custom.prefetch is True
+
+    # 8) Remote moss-vllm MUST NOT match local RTX 5060 benchmark; native "hf" alias MUST match!
+    t_vllm = resolve_tuning(
+        mode="auto",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        engine_id="moss-vllm",
+        gpu_snapshot=rtx5060,
+    )
+    assert t_vllm.strategy == "baseline"
+    assert t_vllm.chunk_target_sec == 540.0
+    assert t_vllm.prefetch is False
+
+    t_hf_alias = resolve_tuning(
+        mode="auto",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        engine_id="hf",
+        gpu_snapshot=rtx5060,
+    )
+    assert t_hf_alias.strategy == "batch"
+    assert t_hf_alias.chunk_target_sec == 360.0
+    assert t_hf_alias.prefetch is True
+
+    # 9) Tight VRAM on verified RTX 5060 NEVER lengthens 360s back up to 540s!
+    rtx5060_tight = {
+        "name": "NVIDIA GeForce RTX 5060 Laptop GPU",
+        "used_mib": 5500,
+        "total_mib": 8151,
+    }
+    t_5060_tight = resolve_tuning(
+        mode="auto",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        engine_id="moss-hf",
+        gpu_snapshot=rtx5060_tight,
+    )
+    assert t_5060_tight.chunk_target_sec == 360.0
+    assert t_5060_tight.prefetch is False
+    assert t_5060_tight.idle_unload_sec == 60.0
+
+
+def test_oom_never_enlarges_short_chunk_and_lyrics_success_keeps_transcribe_degradation(
+    tmp_path: Path,
+) -> None:
+    store = TuningProfileStore(tmp_path / "oom_profiles.json")
+    rt_cuda = WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda")
+    fp = "fp-oom-test"
+
+    # Short 60s chunk hitting OOM MUST NOT reverse-enlarge to 120s!
+    t_short = resolve_tuning(
+        mode="bounded",
+        preference="auto",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+        wait_limit_sec=10.0,
+        field_sources={"wait_limit_sec": "cli"},
+    )
+    assert t_short.chunk_target_sec == 60.0
+    t_after_oom, degraded = record_job_outcome(
+        store,
+        fp,
+        t_short,
+        job_type="transcribe",
+        success=False,
+        oom=True,
+    )
+    assert degraded is True
+    assert t_after_oom.chunk_target_sec == 60.0
+
+    # Transcribe 360s OOM -> shrinks to 270s & marks degraded; subsequent lyrics success MUST NOT
+    # clear transcribe degradation or overwrite transcribe last_good!
+    fp2 = "fp-oom-lyrics"
+    t_batch = resolve_tuning(
+        mode="auto",
+        preference="batch",
+        runtime=rt_cuda,
+        requested_prefetch=False,
+        requested_idle_unload_sec=120.0,
+        requested_chunk_target_sec=None,
+    )
+    assert t_batch.chunk_target_sec == 360.0
+    t_deg, _ = record_job_outcome(
+        store,
+        fp2,
+        t_batch,
+        job_type="transcribe",
+        success=False,
+        oom=True,
+    )
+    assert t_deg.chunk_target_sec == 270.0
+    assert store.get_profile(fp2)["degraded"] is True
+
+    record_job_outcome(
+        store,
+        fp2,
+        t_deg,
+        job_type="lyrics_align",
+        success=True,
+        audio_duration_sec=200.0,
+        wall_sec=10.0,
+    )
+    prof_after_lyrics = store.get_profile(fp2)
+    assert prof_after_lyrics["degraded"] is True
+    assert prof_after_lyrics["degraded_chunk_cap_sec"] == 270.0
+    assert "last_good" not in prof_after_lyrics
+
+    # Only a clean transcribe success clears degradation and records last_good
+    record_job_outcome(
+        store,
+        fp2,
+        t_deg,
+        job_type="transcribe",
+        success=True,
+        audio_duration_sec=240.0,
+        wall_sec=40.0,
+    )
+    prof_recovered = store.get_profile(fp2)
+    assert prof_recovered["degraded"] is False
+    assert prof_recovered["last_good"]["chunk_target_sec"] == 270.0
+
+
+def test_oom_fallback_persists_without_fingerprint_and_effective_capabilities_reported(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    1) Without GPU fingerprint (fp_key=None), OOM rollback persists in-memory across next boundary
+       re-evaluation (and writes zero unknown-card file to disk).
+    2) Podcast-only / --once nodes report actual effective vocal_cache_enabled=False and prefetch=False.
+    """
+    monkeypatch.setattr("wildstring_transcribe.worker.warm_gpu_telemetry", lambda _d: None)
+    monkeypatch.setattr("wildstring_transcribe.worker.sample_gpu_telemetry", lambda _d: None)
+    monkeypatch.setattr("wildstring_transcribe.tuning.sample_gpu_telemetry", lambda _d: None)
+
+    pod_wav = _wav_bytes(2.0)
+    claim_bodies: list[dict] = []
+    stop_event = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/claim"):
+            body = json.loads(request.read().decode("utf-8"))
+            if body["capabilities"].get("prefetch_only") is True:
+                return httpx.Response(204)
+            claim_bodies.append(body)
+            if len(claim_bodies) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-oom-1",
+                        "episode_id": "ep-oom-1",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-oom-1/audio",
+                    },
+                )
+            stop_event.set()
+            return httpx.Response(204)
+        if path.endswith("/audio"):
+            return httpx.Response(200, content=pod_wav, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress") or path.endswith("/fail"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _OomBackend:
+        backend_name = "hf"
+        model_name = "MOSS-Transcribe-Diarize"
+
+        def transcribe_chunk(self, _audio_path: Path, *, prompt: str, max_new_tokens: int):
+            _ = (prompt, max_new_tokens)
+            raise RuntimeError("CUDA out of memory")
+
+        def unload(self) -> None:
+            return None
+
+    store_path = tmp_path / "never_written.json"
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-oom-nofp",
+        once=False,
+        poll_interval_sec=0.01,
+        job_types=("transcribe",),  # No lyrics_align -> vocal_cache_enabled MUST be False!
+        tuning_mode="auto",
+        tuning_preference="batch",  # Starts at 360s + prefetch=True
+        vocal_cache_enabled=True,
+        tuning_field_sources={"tuning_preference": "cli"},
+        tuning_profile_path=store_path,
+    )
+    client = WildStringWorkerClient(
+        cfg.server_url,
+        cfg.token,
+        cfg.worker_name,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _OomBackend(),
+        WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda"),
+        stop_event=stop_event,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc == 0
+    assert len(claim_bodies) == 2
+    assert not store_path.exists()
+
+    # Claim 1: batch (360s + prefetch=True), vocal_cache_enabled=False (no lyrics configured!)
+    t1 = claim_bodies[0]["telemetry"]["tuning"]
+    assert t1["chunk_target_sec"] == 360.0
+    assert t1["prefetch"] is True
+    assert t1["vocal_cache_enabled"] is False
+
+    # Claim 2 (after OOM + boundary re-evaluation with fp_key=None): OOM rollback MUST persist!
+    t2 = claim_bodies[1]["telemetry"]["tuning"]
+    assert t2["chunk_target_sec"] == 270.0
+    assert t2["prefetch"] is False
+    assert t2["idle_unload_sec"] == 60.0
+    assert t2["vocal_cache_enabled"] is False
+
+    # Also verify --once reports effective prefetch=False even under batch preference
+    once_claims: list[dict] = []
+
+    def handler_once(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/claim"):
+            once_claims.append(json.loads(request.read().decode("utf-8")))
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    cfg_once = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-once",
+        once=True,
+        job_types=("transcribe",),
+        tuning_mode="auto",
+        tuning_preference="batch",
+        tuning_field_sources={"tuning_preference": "cli"},
+    )
+    client_once = WildStringWorkerClient(
+        cfg_once.server_url,
+        cfg_once.token,
+        cfg_once.worker_name,
+        client=httpx.Client(transport=httpx.MockTransport(handler_once)),
+    )
+    assert (
+        run_worker_loop(
+            cfg_once,
+            client_once,
+            _OomBackend(),
+            WorkerRuntime("cuda:0", "bfloat16", 540.0, "cuda"),
+        )
+        == 0
+    )
+    assert once_claims[0]["telemetry"]["tuning"]["prefetch"] is False
+    assert once_claims[0]["telemetry"]["tuning"]["vocal_cache_enabled"] is False
 
 
 def test_tuning_modes_precedence_profile_invalidation_and_oom_degradation(tmp_path: Path) -> None:
@@ -798,6 +1067,8 @@ def test_cuda_cold_start_defers_fingerprint_and_recomputes_at_next_job_boundary(
         path = request.url.path
         if path.endswith("/claim"):
             body = json.loads(request.read().decode("utf-8"))
+            if body["capabilities"].get("prefetch_only") is True:
+                return httpx.Response(204)
             claim_bodies.append(body)
             if len(claim_bodies) == 1:
                 # GPU telemetry finishes warming up in background AFTER poll 1!

@@ -50,6 +50,31 @@ _BASELINE_RTF_BY_DEVICE: dict[str, float] = {
 }
 
 
+@dataclass(slots=True, frozen=True)
+class _HardwareBenchmarkRule:
+    """Verified local hardware+backend benchmark rule (strictly local backends only)."""
+
+    gpu_tokens: tuple[str, ...]
+    min_vram_mib: int
+    max_vram_mib: int
+    engine_ids: frozenset[str]
+    dtypes: frozenset[str]
+    measured_rtf: float
+
+
+_LOCAL_MOSS_HF_ENGINE_IDS: frozenset[str] = frozenset({"moss-hf", "hf"})
+_VERIFIED_LOCAL_BENCHMARKS: tuple[_HardwareBenchmarkRule, ...] = (
+    _HardwareBenchmarkRule(
+        gpu_tokens=("rtx 5060", "laptop"),
+        min_vram_mib=7000,
+        max_vram_mib=9200,
+        engine_ids=_LOCAL_MOSS_HF_ENGINE_IDS,
+        dtypes=frozenset({"bfloat16"}),
+        measured_rtf=6.5,
+    ),
+)
+
+
 def normalize_tuning_mode(raw: str | None) -> str:
     mode = (raw or "auto").strip().lower()
     if mode not in TUNING_MODES:
@@ -84,23 +109,29 @@ def _baseline_chunk_sec(device: str) -> float:
     return 180.0
 
 
-def _is_verified_rtx5060_laptop_moss_bf16(
+def _match_verified_local_benchmark(
     *,
     runtime: WorkerRuntime,
     gpu_snapshot: dict[str, Any] | None,
     engine_id: str | None,
-) -> bool:
-    if not runtime.device.startswith("cuda") or runtime.dtype != "bfloat16":
-        return False
-    if not (engine_id and "moss" in engine_id.lower()):
-        return False
-    if not isinstance(gpu_snapshot, dict):
-        return False
-    name = str(gpu_snapshot.get("name") or "").lower()
-    total = gpu_snapshot.get("total_mib")
-    return (
-        "rtx 5060" in name and "laptop" in name and isinstance(total, int) and 7000 <= total <= 9200
-    )
+) -> _HardwareBenchmarkRule | None:
+    if not runtime.device.startswith("cuda") or not engine_id or not isinstance(gpu_snapshot, dict):
+        return None
+    norm_engine = engine_id.strip().lower()
+    norm_dtype = runtime.dtype.strip().lower()
+    gpu_name = str(gpu_snapshot.get("name") or "").lower()
+    total_mib = gpu_snapshot.get("total_mib")
+    if not gpu_name or not isinstance(total_mib, int):
+        return None
+    for rule in _VERIFIED_LOCAL_BENCHMARKS:
+        if (
+            norm_engine in rule.engine_ids
+            and norm_dtype in rule.dtypes
+            and rule.min_vram_mib <= total_mib <= rule.max_vram_mib
+            and all(tok in gpu_name for tok in rule.gpu_tokens)
+        ):
+            return rule
+    return None
 
 
 @dataclass(slots=True, frozen=True)
@@ -145,7 +176,7 @@ class ResolvedTuning:
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def to_telemetry_dict(self) -> dict[str, Any]:
-        """Serialize strictly to the Protocol v2 `telemetry.tuning` whitelist."""
+        """Serialize strictly to the Protocol v1 `telemetry.tuning` whitelist."""
         out: dict[str, Any] = {
             "mode": self.mode if self.mode in TUNING_MODES else "auto",
             "source": self.source if self.source in TUNING_SOURCES else "default",
@@ -249,6 +280,7 @@ def resolve_tuning(
     requested_idle_unload_sec: float,
     requested_chunk_target_sec: float | None,
     preference: str = "auto",
+    prefetch_capable: bool = True,
     vocal_cache_enabled: bool = True,
     vram_limit_mib: int | None = None,
     wait_limit_sec: float | None = None,
@@ -264,6 +296,7 @@ def resolve_tuning(
     - Never enlarges ``chunk_target_sec`` above the device baseline (540/270/180s) automatically.
     - Never extends idle_unload_sec beyond conservative 120s automatically.
     - Never swaps models or dtypes, and never lets stale ``last_good`` lock out adaptation.
+    - Reports actual effective ``prefetch`` and ``vocal_cache_enabled`` capabilities.
     """
     norm_mode = normalize_tuning_mode(mode)
     norm_pref = normalize_tuning_preference(preference)
@@ -303,10 +336,19 @@ def resolve_tuning(
         and total_audio_sec >= _AUTO_MIN_TRANSCRIBE_AUDIO_SEC
         and measured_rtf is not None
     )
+    matched_rule = _match_verified_local_benchmark(
+        runtime=runtime,
+        gpu_snapshot=gpu_snapshot,
+        engine_id=engine_id,
+    )
     raw_rtf = (
         measured_rtf
         if measured_rtf is not None
-        else _BASELINE_RTF_BY_DEVICE[_device_family(runtime.device)]
+        else (
+            matched_rule.measured_rtf
+            if matched_rule is not None
+            else _BASELINE_RTF_BY_DEVICE[_device_family(runtime.device)]
+        )
     )
     safe_rtf = max(0.25, raw_rtf * _WAIT_RTF_SAFETY_MARGIN)
 
@@ -325,6 +367,11 @@ def resolve_tuning(
                     f"fixed chunk_target_sec={chunk_sec:.0f}s may exceed wait_limit_sec={wait_limit_sec:.0f}s "
                     f"(est. {est_chunk_wall:.0f}s/chunk)"
                 )
+        if prefetch and not prefetch_capable:
+            warnings.append(
+                "prefetch requested but disabled because worker is --once or lacks transcribe"
+            )
+            prefetch = False
         eff_source = _highest_source(sources, used_measured=False)
         return ResolvedTuning(
             mode="fixed",
@@ -367,12 +414,7 @@ def resolve_tuning(
             tight_vram = True
 
     used_measured = False
-    verified_hw = _is_verified_rtx5060_laptop_moss_bf16(
-        runtime=runtime,
-        gpu_snapshot=gpu_snapshot,
-        engine_id=engine_id,
-    )
-    eligible_auto = bool((verified_hw or has_enough_samples) and not degraded and not tight_vram)
+    eligible_auto_hw = bool(matched_rule is not None or has_enough_samples)
 
     if "chunk_target_sec" in locked:
         strategy = "custom"
@@ -388,10 +430,11 @@ def resolve_tuning(
         if "prefetch" not in locked:
             prefetch = True
         strategy = "interactive"
-    elif eligible_auto:
+    elif eligible_auto_hw:
+        # Keep 360s batch chunk target even under tight VRAM so tight VRAM never lengthens 360s -> 540s.
         chunk_sec = min(baseline_chunk, _BATCH_CHUNK_SEC)
         if "prefetch" not in locked:
-            prefetch = True
+            prefetch = not tight_vram and not degraded
         strategy = "batch"
         if has_enough_samples:
             used_measured = True
@@ -424,12 +467,14 @@ def resolve_tuning(
             else:
                 chunk_sec = max_chunk_for_wait
 
-    # Tight VRAM or recent OOM/VRAM-breach degradation always takes precedence over unlocked settings.
+    # Tight VRAM or recent transcribe OOM/VRAM-breach degradation always caps downward only.
     if tight_vram or degraded:
         if "prefetch" not in locked:
             prefetch = False
         if "idle_unload_sec" not in locked:
             idle_sec = min(idle_sec, 60.0)
+        if "chunk_target_sec" not in locked and tight_vram and chunk_sec > _BATCH_CHUNK_SEC:
+            chunk_sec = min(chunk_sec, _BATCH_CHUNK_SEC)
     if degraded and "chunk_target_sec" not in locked:
         cap = degraded_chunk_cap
         if isinstance(last_good, dict) and isinstance(
@@ -438,8 +483,12 @@ def resolve_tuning(
             lg_chunk = float(last_good["chunk_target_sec"])
             cap = min(cap, lg_chunk) if cap is not None else lg_chunk
         if cap is not None:
-            chunk_sec = max(_MIN_WAIT_CHUNK_SEC, min(chunk_sec, cap))
+            chunk_sec = min(chunk_sec, max(_MIN_WAIT_CHUNK_SEC, cap))
             used_measured = True
+
+    # Never report prefetch=True when the worker cannot actually prefetch (--once or no transcribe).
+    if not prefetch_capable:
+        prefetch = False
 
     eff_source = _highest_source(sources, used_measured=used_measured)
     return ResolvedTuning(
@@ -470,10 +519,14 @@ def record_job_outcome(
     wall_sec: float | None = None,
     download_sec: float | None = None,
     peak_vram_mib: int | None = None,
+    in_memory_profile: dict[str, Any] | None = None,
 ) -> tuple[ResolvedTuning, bool]:
     """Update local measured profile and apply conservative degradation between jobs if needed.
 
-    Returns ``(updated_tuning, degraded_now)``. Never modifies user `.env` files.
+    - Only ``job_type == "transcribe"`` clears podcast degradation or updates transcribe ``last_good``.
+    - OOM chunk reduction NEVER enlarges an already-short chunk (e.g. 60s stays 60s).
+    - When ``fingerprint_key`` is None, degradation state is still tracked in ``in_memory_profile``
+      so boundary re-evaluation preserves OOM rollback without writing an unknown-card disk profile.
     """
     vram_exceeded = bool(
         tuning.vram_limit_mib is not None
@@ -481,10 +534,16 @@ def record_job_outcome(
         and peak_vram_mib > tuning.vram_limit_mib
     )
     need_degrade = bool(oom or vram_exceeded)
+    is_transcribe = job_type == "transcribe"
 
-    profile: dict[str, Any] = (
-        store.get_profile(fingerprint_key) if (store is not None and fingerprint_key) else None
-    ) or {"by_job_type": {}}
+    if store is not None and fingerprint_key:
+        profile: dict[str, Any] = store.get_profile(fingerprint_key) or {"by_job_type": {}}
+    elif in_memory_profile is not None:
+        profile = in_memory_profile
+        profile.setdefault("by_job_type", {})
+    else:
+        profile = {"by_job_type": {}}
+
     by_type = profile.setdefault("by_job_type", {})
     jt_stats = by_type.setdefault(
         job_type,
@@ -514,13 +573,14 @@ def record_job_outcome(
             jt_stats["peak_vram_mib"] = max(
                 int(jt_stats.get("peak_vram_mib") or 0), int(peak_vram_mib)
             )
-        profile["degraded"] = False
-        profile.pop("degraded_chunk_cap_sec", None)
-        profile["last_good"] = {
-            "prefetch": tuning.prefetch,
-            "idle_unload_sec": tuning.idle_unload_sec,
-            "chunk_target_sec": tuning.chunk_target_sec,
-        }
+        if is_transcribe:
+            profile["degraded"] = False
+            profile.pop("degraded_chunk_cap_sec", None)
+            profile["last_good"] = {
+                "prefetch": tuning.prefetch,
+                "idle_unload_sec": tuning.idle_unload_sec,
+                "chunk_target_sec": tuning.chunk_target_sec,
+            }
         profile["updated_at"] = round(time.time(), 2)
         if store is not None and fingerprint_key:
             store.save_profile(fingerprint_key, profile)
@@ -533,7 +593,8 @@ def record_job_outcome(
             jt_stats["peak_vram_mib"] = max(
                 int(jt_stats.get("peak_vram_mib") or 0), int(peak_vram_mib)
             )
-        profile["degraded"] = True
+        if is_transcribe:
+            profile["degraded"] = True
 
         if tuning.mode == "fixed":
             profile["updated_at"] = round(time.time(), 2)
@@ -549,11 +610,16 @@ def record_job_outcome(
             else min(tuning.idle_unload_sec, 60.0)
         )
         new_chunk = tuning.chunk_target_sec
-        if "chunk_target_sec" not in tuning.locked_fields:
+        if is_transcribe and "chunk_target_sec" not in tuning.locked_fields:
             if last_good and isinstance(last_good.get("chunk_target_sec"), (int, float)):
-                new_chunk = min(tuning.chunk_target_sec, float(last_good["chunk_target_sec"]))
+                new_chunk = min(new_chunk, float(last_good["chunk_target_sec"]))
             if oom:
-                new_chunk = max(120.0, round(new_chunk * 0.75, 1))
+                # Never enlarge an already-short chunk on OOM (e.g. 60s stays 60s).
+                shrunk = max(_MIN_WAIT_CHUNK_SEC, round(new_chunk * 0.75, 1))
+                new_chunk = min(new_chunk, shrunk)
+            prev_cap = profile.get("degraded_chunk_cap_sec")
+            if isinstance(prev_cap, (int, float)):
+                new_chunk = min(new_chunk, float(prev_cap))
             profile["degraded_chunk_cap_sec"] = new_chunk
         profile["updated_at"] = round(time.time(), 2)
         if store is not None and fingerprint_key:
@@ -588,7 +654,7 @@ def build_worker_telemetry(
     gpu_override: dict[str, Any] | None = None,
     sample_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Build strictly whitelisted Protocol v2 top-level `telemetry` payload.
+    """Build strictly whitelisted Protocol v1 top-level `telemetry` payload.
 
     Never includes logs, URLs, credentials, file paths, lyrics, env vars, or job history.
     """
