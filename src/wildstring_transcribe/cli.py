@@ -190,6 +190,16 @@ def _env_int(name: str, default: int) -> int:
         raise SystemExit(f"Invalid integer for environment variable {name}: {raw!r}") from exc
 
 
+def _env_optional_int(name: str, default: int | None = None) -> int | None:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid integer for environment variable {name}: {raw!r}") from exc
+
+
 def _env_float(name: str, default: float | None) -> float | None:
     raw = _env_str(name)
     if raw is None:
@@ -531,6 +541,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_bool("WILDSTRING_DISABLE_VOCAL_CACHE", False),
         help="Disable bounded local cache for separated vocal stems.",
     )
+    worker_p.add_argument(
+        "--tuning-mode",
+        default=_env_str("WILDSTRING_TUNING_MODE", "auto"),
+        choices=["auto", "bounded", "fixed"],
+        help="Local hardware tuning mode: auto, bounded, fixed (default: auto).",
+    )
+    worker_p.add_argument(
+        "--vram-limit-mib",
+        type=int,
+        default=_env_optional_int("WILDSTRING_VRAM_LIMIT_MIB", None),
+        help="Optional local GPU VRAM budget in MiB for bounded/auto tuning.",
+    )
+    worker_p.add_argument(
+        "--wait-limit-sec",
+        type=float,
+        default=_env_float("WILDSTRING_WAIT_LIMIT_SEC", None),
+        help="Optional target max single-song wait in seconds (bounds chunk length downward only).",
+    )
     _add_backend_options(worker_p)
 
     align_p = sub.add_parser(
@@ -862,7 +890,46 @@ def _cmd_align_lyrics(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_worker(args: argparse.Namespace) -> int:
+def _argv_has_flag(argv: Sequence[str], flag: str) -> bool:
+    for token in argv:
+        if token == "--":
+            break
+        if token == flag or token.startswith(f"{flag}="):
+            return True
+    return False
+
+
+def _resolve_tuning_field_sources(
+    raw_argv: Sequence[str],
+    pre_env_keys: set[str],
+    loaded_env_keys: dict[str, str],
+) -> dict[str, str]:
+    mapping = (
+        ("tuning_mode", "--tuning-mode", "WILDSTRING_TUNING_MODE"),
+        ("prefetch", "--prefetch", "WILDSTRING_WORKER_PREFETCH"),
+        ("idle_unload_sec", "--idle-unload-sec", "WILDSTRING_IDLE_UNLOAD_SEC"),
+        ("chunk_target_sec", "--chunk-sec", "WILDSTRING_CHUNK_SEC"),
+        ("vram_limit_mib", "--vram-limit-mib", "WILDSTRING_VRAM_LIMIT_MIB"),
+        ("wait_limit_sec", "--wait-limit-sec", "WILDSTRING_WAIT_LIMIT_SEC"),
+    )
+    sources: dict[str, str] = {}
+    for field_name, flag, env_key in mapping:
+        if _argv_has_flag(raw_argv, flag):
+            sources[field_name] = "cli"
+        elif env_key in pre_env_keys and os.environ.get(env_key, "").strip():
+            sources[field_name] = "env"
+        elif env_key in loaded_env_keys and loaded_env_keys[env_key].strip():
+            sources[field_name] = "file"
+        else:
+            sources[field_name] = "default"
+    return sources
+
+
+def _cmd_worker(
+    args: argparse.Namespace,
+    *,
+    tuning_field_sources: dict[str, str] | None = None,
+) -> int:
     if not args.server:
         raise SystemExit("--server (or WILDSTRING_SERVER_URL) is required for worker mode")
     if not args.token:
@@ -909,6 +976,11 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         enable_prefetch=bool(args.prefetch),
         max_chunk_retries=max(0, int(args.max_chunk_retries)),
         vocal_cache_enabled=not bool(args.no_vocal_cache),
+        tuning_mode=args.tuning_mode,
+        vram_limit_mib=args.vram_limit_mib,
+        wait_limit_sec=args.wait_limit_sec,
+        tuning_field_sources=tuning_field_sources,
+        tuning_profile_path=default_cache_dir() / "tuning_profiles.json",
     )
     client = WildStringWorkerClient(
         server_url=config.server_url,
@@ -967,8 +1039,10 @@ def _warn_env_file_permissions(env_path: Path, loaded_keys: dict[str, str]) -> N
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    pre_env_keys = set(os.environ.keys())
     explicit_env_file, no_env_file = _extract_env_file_flags(raw_argv)
     loaded_env_path, loaded_env_keys = load_env_file(explicit_env_file, no_env_file=no_env_file)
+    tuning_field_sources = _resolve_tuning_field_sources(raw_argv, pre_env_keys, loaded_env_keys)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -991,7 +1065,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "align-lyrics":
         return _cmd_align_lyrics(args)
     if args.command == "worker":
-        return _cmd_worker(args)
+        return _cmd_worker(args, tuning_field_sources=tuning_field_sources)
     parser.error(f"Unknown command: {args.command}")
     return 2
 
