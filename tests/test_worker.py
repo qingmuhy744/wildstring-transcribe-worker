@@ -27,6 +27,7 @@ from wildstring_transcribe.worker import (
     WorkerAuthError,
     WorkerConfig,
     WorkerJobError,
+    WorkerProtocolUpgradeError,
     run_worker_loop,
 )
 
@@ -104,7 +105,7 @@ def test_worker_cdn_success_never_sends_auth() -> None:
                 headers={"Content-Type": "audio/wav"},
             )
         assert auth == "Bearer secret-tok"
-        assert request.headers.get("x-wildstring-worker-protocol") == "1"
+        assert request.headers.get("x-wildstring-worker-protocol") == "2"
 
         if request.url.path == "/api/v1/podcasts/transcription-jobs/claim":
             return httpx.Response(
@@ -147,10 +148,13 @@ def test_worker_cdn_success_never_sends_auth() -> None:
     assert transcriber.unloaded >= 1
     assert len(completed_bodies) == 1
     body = completed_bodies[0]
-    assert body["protocol_version"] == 1
+    assert body["protocol_version"] == 2
     assert body["worker_name"] == "pc"
     assert body["metrics"]["audio_source"] == "rss_direct"
     assert body["metrics"]["downloaded_bytes"] == len(audio_bytes)
+    assert "download" in body["metrics"]["stage_seconds"]
+    assert "preprocess" in body["metrics"]["stage_seconds"]
+    assert "inference" in body["metrics"]["stage_seconds"]
     assert len(body["segments"]) == 1
     assert body["segments"][0]["cluster_id"] == "0:S01"
     assert any(url == "https://cdn.example.com/ep.wav" and auth is None for _, url, auth in events)
@@ -594,7 +598,7 @@ def test_complete_retries_on_429_and_503_with_idempotency_key() -> None:
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     payload = CompletePayload(
-        protocol_version=1,
+        protocol_version=2,
         transcription_model="stub",
         embedding_model=None,
         segments=[],
@@ -743,3 +747,453 @@ def test_worker_rejects_truncated_audio_and_blocks_ssrf_redirects(tmp_path: Path
     assert len(fail_bodies) == 1
     assert fail_bodies[0]["error_code"] == "audio_decode_failed"
     assert fail_bodies[0]["retryable"] is True
+
+
+def test_protocol_v2_426_upgrade_required_stops_immediately() -> None:
+    claim_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal claim_calls
+        assert request.headers.get("x-wildstring-worker-protocol") == "2"
+        if request.url.path.endswith("/claim"):
+            claim_calls += 1
+            body = json.loads(request.read().decode("utf-8"))
+            assert body["protocol_version"] == 2
+            assert "supports_prefetch" not in body["capabilities"]
+            return httpx.Response(426, text="Worker protocol v2 required")
+        return httpx.Response(426, text="Upgrade Required")
+
+    client = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-v2",
+        retry_max_attempts=3,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-v2",
+        once=False,
+        poll_interval_sec=0.1,
+    )
+    with pytest.raises(WorkerProtocolUpgradeError):
+        run_worker_loop(
+            cfg, client, _StubTranscriber(), WorkerRuntime("cpu", "float32", 180.0, "cpu")
+        )
+    assert claim_calls == 1
+
+    # Also ensure 426 on progress and complete raises immediately with no retries
+    with pytest.raises(WorkerProtocolUpgradeError):
+        client.report_progress(
+            "job-1", stage="transcribing", chunk=1, total_chunks=2, elapsed_sec=1.0
+        )
+    payload = CompletePayload(
+        protocol_version=2,
+        transcription_model="stub",
+        embedding_model=None,
+        segments=[],
+        cluster_embeddings={},
+        cue_seeds=[],
+        metrics=PipelineMetrics(
+            audio_duration_sec=1.0,
+            total_chunks=1,
+            elapsed_sec=0.1,
+            realtime_factor=10.0,
+            backend="stub",
+            device="cpu",
+            dtype="float32",
+            transcription_model="stub",
+            embedding_model=None,
+            peak_vram_mib=None,
+        ),
+        worker_name="pc-v2",
+    )
+    with pytest.raises(WorkerProtocolUpgradeError):
+        client.complete_job("job-1", payload)
+
+
+def test_after_chunk_capability_and_priority_lyrics_preemption() -> None:
+    from wildstring_transcribe.lyrics_align import AlignedLyricLine, AlignedWord, NoneVocalSeparator
+
+    podcast_wav = _wav_bytes(28.0)
+    song_wav = _wav_bytes(4.0)
+
+    # First verify after_chunk is NOT advertised when only transcribe is enabled
+    seen_only_transcribe_caps: list[dict] = []
+
+    def handler_no_lyrics(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/claim"):
+            seen_only_transcribe_caps.append(
+                json.loads(request.read().decode("utf-8"))["capabilities"]
+            )
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    c_no = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-pod",
+        client=httpx.Client(transport=httpx.MockTransport(handler_no_lyrics)),
+    )
+    run_worker_loop(
+        WorkerConfig(
+            server_url="https://nas.example.com",
+            token="tok",
+            worker_name="pc-pod",
+            once=True,
+            job_types=("transcribe",),
+        ),
+        c_no,
+        _StubTranscriber(),
+        WorkerRuntime("cpu", "float32", 8.0, "cpu"),
+    )
+    assert "after_chunk" not in seen_only_transcribe_caps[0]
+
+    # Now test full preemption flow:
+    # Chunk 1 progress returns priority_pending=True -> priority claim returns 200 lyrics_align
+    # Chunk 2 progress returns priority_pending=True -> priority claim returns 204 (immediate resume)
+    claim_requests: list[dict] = []
+    progress_stages: list[tuple[str, str]] = []
+    completed: dict[str, dict] = {}
+    podcast_claimed = False
+    priority_claims = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal podcast_claimed, priority_claims
+        path = request.url.path
+        if path.endswith("/claim"):
+            body = json.loads(request.read().decode("utf-8"))
+            claim_requests.append(body)
+            caps = body["capabilities"]
+            if caps.get("priority_only") is True:
+                priority_claims += 1
+                assert caps["job_types"] == ["lyrics_align"]
+                if priority_claims == 1:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "job_id": "job-song-1",
+                            "track_id": "trk-99",
+                            "job_type": "lyrics_align",
+                            "audio_fetch_mode": "nas_only",
+                            "nas_audio_url": "/api/v1/tracks/trk-99/audio",
+                            "lyrics_text": "第一句唱词\n第二句唱词",
+                            "lyrics_line_ids": ["id-a", "id-b"],
+                            "lyrics_mode": "align",
+                            "lyrics_lead_ms": 0,
+                        },
+                    )
+                return httpx.Response(204)
+            if not podcast_claimed:
+                podcast_claimed = True
+                assert caps.get("after_chunk") is True
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-pod-1",
+                        "episode_id": "ep-pod-1",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-1/audio",
+                        "chunk_target_sec": 8.0,
+                        "lease_sec": 600,
+                    },
+                )
+            return httpx.Response(204)
+        if path.endswith("/job-pod-1/audio"):
+            return httpx.Response(200, content=podcast_wav, headers={"Content-Type": "audio/wav"})
+        if path == "/api/v1/tracks/trk-99/audio":
+            return httpx.Response(200, content=song_wav, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress"):
+            jid = path.split("/")[-2]
+            pbody = json.loads(request.read().decode("utf-8"))
+            progress_stages.append((jid, pbody["stage"]))
+            if jid == "job-pod-1" and pbody["stage"] == "transcribing" and pbody["chunk"] in {1, 2}:
+                return httpx.Response(200, json={"ok": True, "priority_pending": True})
+            return httpx.Response(200, json={"ok": True, "priority_pending": False})
+        if path.endswith("/complete"):
+            jid = path.split("/")[-2]
+            completed[jid] = json.loads(request.read().decode("utf-8"))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _TrackingAligner:
+        aligner_id = "stub-align"
+
+        def __init__(self) -> None:
+            self.unloaded = 0
+
+        def align(self, _wav: Path, lines, **_kw):
+            return (
+                [
+                    AlignedLyricLine(
+                        text=ln.display_text,
+                        time_ms=500 + i * 1500,
+                        end_ms=1800 + i * 1500,
+                        words=[
+                            AlignedWord(
+                                text=ln.display_text[0],
+                                start_ms=500 + i * 1500,
+                                end_ms=900 + i * 1500,
+                                confidence=0.95,
+                            )
+                        ],
+                        confidence=0.95,
+                        line_id=ln.line_id,
+                    )
+                    for i, ln in enumerate(lines)
+                ],
+                "stub-ctc",
+            )
+
+        def unload(self) -> None:
+            self.unloaded += 1
+
+    transcriber = _StubTranscriber()
+    aligner = _TrackingAligner()
+    client = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-dual",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-dual",
+        once=True,
+        job_types=("transcribe", "lyrics_align"),
+        chunk_target_sec=8.0,
+        overlap_sec=1.0,
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        transcriber,
+        WorkerRuntime("cpu", "float32", 8.0, "cpu"),
+        lyrics_separator=NoneVocalSeparator(),
+        lyrics_aligner=aligner,
+    )
+    assert rc == 0
+    assert priority_claims == 2
+    assert set(completed.keys()) == {"job-pod-1", "job-song-1"}
+    # MOSS was unloaded for priority song, and aligner was unloaded before podcast resumed
+    assert transcriber.unloaded >= 1
+    assert aligner.unloaded >= 1
+    # Priority song emitted separating + aligning stages and strict line_ids
+    song_stages = [st for jid, st in progress_stages if jid == "job-song-1"]
+    assert "separating" in song_stages
+    assert "aligning" in song_stages
+    song_res = completed["job-song-1"]["lyrics_result"]
+    assert [d["line_id"] for d in song_res["line_diagnostics"]] == ["id-a", "id-b"]
+    assert "separating" in completed["job-song-1"]["metrics"]["stage_seconds"]
+    assert "aligning" in completed["job-song-1"]["metrics"]["stage_seconds"]
+
+
+def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
+    from wildstring_transcribe.lyrics_align import AlignedLyricLine, NoneVocalSeparator
+
+    pod_wav = _wav_bytes(3.0)
+    song_wav = _wav_bytes(3.0)
+    stop_event = threading.Event()
+    prefetch_audio_served = threading.Event()
+    order_completed: list[str] = []
+    prefetch_claimed = False
+    pod1_claimed = False
+    song_served = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal prefetch_claimed, pod1_claimed, song_served
+        path = request.url.path
+        if path.endswith("/claim"):
+            caps = json.loads(request.read().decode("utf-8"))["capabilities"]
+            if caps.get("prefetch_only") is True:
+                assert caps["job_types"] == ["transcribe"]
+                if not prefetch_claimed:
+                    prefetch_claimed = True
+                    return httpx.Response(
+                        200,
+                        json={
+                            "job_id": "job-pod-prefetched",
+                            "episode_id": "ep-2",
+                            "job_type": "transcribe",
+                            "audio_fetch_mode": "nas_only",
+                            "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-prefetched/audio",
+                            "lease_sec": 600,
+                        },
+                    )
+                return httpx.Response(204)
+            if caps.get("priority_only") is True:
+                if not song_served:
+                    song_served = True
+                    return httpx.Response(
+                        200,
+                        json={
+                            "job_id": "job-prio-song",
+                            "track_id": "trk-prio",
+                            "job_type": "lyrics_align",
+                            "audio_fetch_mode": "nas_only",
+                            "nas_audio_url": "/api/v1/tracks/trk-prio/audio",
+                            "lyrics_text": "优先单曲唱词",
+                            "lyrics_line_ids": ["prio-1"],
+                            "lyrics_lead_ms": 0,
+                        },
+                    )
+                return httpx.Response(204)
+            if not pod1_claimed:
+                pod1_claimed = True
+                return httpx.Response(
+                    200,
+                    json={
+                        "job_id": "job-pod-1",
+                        "episode_id": "ep-1",
+                        "job_type": "transcribe",
+                        "audio_fetch_mode": "nas_only",
+                        "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-1/audio",
+                        "lease_sec": 600,
+                    },
+                )
+            stop_event.set()
+            return httpx.Response(204)
+        if path.endswith("/audio"):
+            content = song_wav if "trk-prio" in path else pod_wav
+            if "job-pod-prefetched" in path:
+                prefetch_audio_served.set()
+            return httpx.Response(200, content=content, headers={"Content-Type": "audio/wav"})
+        if path.endswith("/progress"):
+            return httpx.Response(200, json={"ok": True})
+        if path.endswith("/complete"):
+            jid = path.split("/")[-2]
+            order_completed.append(jid)
+            if len(order_completed) >= 3:
+                stop_event.set()
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _SlowFirstChunkTranscriber(_StubTranscriber):
+        def transcribe_chunk(self, audio_path: Path, *, prompt: str, max_new_tokens: int):
+            # Wait deterministically for the background prefetch thread to download + normalize
+            import time
+
+            if prefetch_audio_served.wait(timeout=3.0):
+                time.sleep(0.35)
+            return super().transcribe_chunk(
+                audio_path, prompt=prompt, max_new_tokens=max_new_tokens
+            )
+
+    class _MiniAligner:
+        aligner_id = "stub"
+
+        def align(self, _wav: Path, lines, **_kw):
+            return (
+                [
+                    AlignedLyricLine(
+                        text=ln.display_text,
+                        time_ms=500,
+                        end_ms=2000,
+                        confidence=0.9,
+                        line_id=ln.line_id,
+                    )
+                    for ln in lines
+                ],
+                "stub-ctc",
+            )
+
+        def unload(self) -> None:
+            return None
+
+    client = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-pref",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-pref",
+        once=False,
+        poll_interval_sec=0.05,
+        job_types=("transcribe", "lyrics_align"),
+        enable_prefetch=True,
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        _SlowFirstChunkTranscriber(),
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+        lyrics_separator=NoneVocalSeparator(),
+        lyrics_aligner=_MiniAligner(),
+        stop_event=stop_event,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc == 0
+    assert prefetch_claimed is True
+    # Priority song ran BEFORE the prefetched background podcast!
+    assert order_completed == ["job-pod-1", "job-prio-song", "job-pod-prefetched"]
+
+
+def test_lyrics_align_invalid_line_ids_fails_non_retryable() -> None:
+    from wildstring_transcribe.lyrics_align import NoneVocalSeparator
+
+    song_wav = _wav_bytes(3.0)
+    fail_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(
+                200,
+                json={
+                    "job_id": "job-bad-ids",
+                    "track_id": "trk-1",
+                    "job_type": "lyrics_align",
+                    "audio_fetch_mode": "nas_only",
+                    "nas_audio_url": "/api/v1/tracks/trk-1/audio",
+                    "lyrics_text": "第一句\n第二句",
+                    "lyrics_line_ids": ["only-one-id"],
+                },
+            )
+        if request.url.path.endswith("/audio"):
+            return httpx.Response(200, content=song_wav, headers={"Content-Type": "audio/wav"})
+        if request.url.path.endswith("/progress"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/fail"):
+            fail_bodies.append(json.loads(request.read().decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    class _DummyAligner:
+        aligner_id = "stub"
+
+        def align(self, _wav: Path, _lines, **_kw):
+            raise AssertionError("align should not run on invalid line_ids")
+
+        def unload(self) -> None:
+            return None
+
+    client = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-bad",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-bad",
+        once=True,
+        job_types=("lyrics_align",),
+    )
+    rc = run_worker_loop(
+        cfg,
+        client,
+        None,
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+        lyrics_separator=NoneVocalSeparator(),
+        lyrics_aligner=_DummyAligner(),
+    )
+    assert rc == 0
+    assert len(fail_bodies) == 1
+    assert fail_bodies[0]["error_code"] == "invalid_lyrics_line_ids"
+    assert fail_bodies[0]["retryable"] is False

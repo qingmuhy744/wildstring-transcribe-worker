@@ -13,6 +13,7 @@ from typing import Any
 from wildstring_transcribe import PROTOCOL_VERSION
 from wildstring_transcribe.chunking import normalize_to_wav16k
 from wildstring_transcribe.engines.base import (
+    ChunkBoundaryCallback,
     ChunkedDiarizeEngine,
     ChunkTranscriber,
     EngineContext,
@@ -103,6 +104,13 @@ def run_transcription_pipeline(
     expected_duration_sec: float | None = None,
     language: str | None = None,
     extra_options: dict[str, Any] | None = None,
+    job_id: str | None = None,
+    checkpoint_path: Path | None = None,
+    max_chunk_retries: int = 2,
+    on_chunk_boundary: ChunkBoundaryCallback | None = None,
+    pre_normalized_wav16k: Path | None = None,
+    pre_normalized_duration_sec: float | None = None,
+    initial_stage_seconds: dict[str, float] | None = None,
 ) -> CompletePayload:
     """Run audio normalization, pluggable engine ASR+diarization, and voiceprint extraction."""
     started = time.monotonic()
@@ -114,14 +122,28 @@ def run_transcription_pipeline(
     )
     run_dir.mkdir(parents=True, exist_ok=True)
     engine = ensure_transcription_engine(transcriber)
+    stage_seconds: dict[str, float] = {
+        str(k): round(float(v), 3) for k, v in (initial_stage_seconds or {}).items()
+    }
 
     try:
         _emit_progress(progress_callback, "chunking", 0, 0, time.monotonic() - started)
-        wav16k, audio_duration_sec = normalize_to_wav16k(
-            audio_path,
-            run_dir / "audio_16k.wav",
-        )
+        prep_started = time.monotonic()
+        if pre_normalized_wav16k is not None and pre_normalized_wav16k.is_file():
+            wav16k = pre_normalized_wav16k
+            if pre_normalized_duration_sec is not None:
+                audio_duration_sec = float(pre_normalized_duration_sec)
+            else:
+                from wildstring_transcribe.chunking import probe_duration
+
+                audio_duration_sec = probe_duration(wav16k)
+        else:
+            wav16k, audio_duration_sec = normalize_to_wav16k(
+                audio_path,
+                run_dir / "audio_16k.wav",
+            )
         _check_audio_not_truncated(audio_duration_sec, expected_duration_sec)
+        prep_sec = time.monotonic() - prep_started
         LOGGER.info("Normalized audio to 16 kHz mono WAV (duration=%.1fs)", audio_duration_sec)
         context = EngineContext(
             runtime=runtime,
@@ -136,8 +158,22 @@ def run_transcription_pipeline(
             cancel_event=cancel_event,
             language=language,
             extra_options=dict(extra_options or {}),
+            job_id=job_id,
+            audio_sha256=audio_sha256,
+            checkpoint_path=checkpoint_path,
+            max_chunk_retries=max_chunk_retries,
+            on_chunk_boundary=on_chunk_boundary,
         )
         engine_result = engine.transcribe(wav16k, audio_duration_sec, context)
+        stage_seconds["preprocess"] = round(
+            stage_seconds.get("preprocess", 0.0)
+            + prep_sec
+            + float(engine_result.stage_seconds.get("chunk_plan", 0.0)),
+            3,
+        )
+        for key in ("model_load", "inference", "chunk_retries"):
+            if key in engine_result.stage_seconds:
+                stage_seconds[key] = round(float(engine_result.stage_seconds[key]), 3)
         merged_segments = engine_result.segments
 
         cluster_embeddings: dict[str, ClusterEmbedding] = {}
@@ -172,9 +208,11 @@ def run_transcription_pipeline(
                 cue_candidates,
                 voiceprint_extractor,
             )
+            vp_sec = time.monotonic() - vp_started
+            stage_seconds["voiceprint"] = round(vp_sec, 3)
             LOGGER.info(
                 "Voiceprint extraction finished in %.1fs (model=%s, clusters=%d, cue_seeds=%d)",
-                time.monotonic() - vp_started,
+                vp_sec,
                 embedding_model_id,
                 len(cluster_embeddings),
                 len(cue_seeds),
@@ -216,6 +254,7 @@ def run_transcription_pipeline(
             audio_sha256=audio_sha256,
             peak_vram_mib=get_peak_vram_mib(runtime.device),
             chunk_metrics=engine_result.chunk_metrics,
+            stage_seconds=stage_seconds,
         )
 
         return CompletePayload(
@@ -268,16 +307,19 @@ def run_voiceprint_pipeline(
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Voiceprint job cancelled before normalization")
         _emit_progress(progress_callback, "chunking", 0, 1, time.monotonic() - started)
+        prep_started = time.monotonic()
         wav16k, audio_duration_sec = normalize_to_wav16k(
             audio_path,
             run_dir / "audio_16k.wav",
         )
         _check_audio_not_truncated(audio_duration_sec, expected_duration_sec)
+        prep_sec = time.monotonic() - prep_started
         LOGGER.info("Normalized audio to 16 kHz mono WAV (duration=%.1fs)", audio_duration_sec)
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Voiceprint job cancelled before voiceprint extraction")
         _emit_progress(progress_callback, "voiceprint", 1, 1, time.monotonic() - started)
 
+        vp_started = time.monotonic()
         cluster_embeddings = extract_cluster_embeddings_from_audio(
             wav16k,
             input_segments,
@@ -292,6 +334,7 @@ def run_voiceprint_pipeline(
             cue_candidates,
             voiceprint_extractor,
         )
+        vp_sec = time.monotonic() - vp_started
 
         final_segments = list(input_segments)
         speaker_map: dict[str, str] | None = None
@@ -325,6 +368,10 @@ def run_voiceprint_pipeline(
             audio_sha256=audio_sha256,
             peak_vram_mib=None,
             chunk_metrics=[],
+            stage_seconds={
+                "preprocess": round(prep_sec, 3),
+                "voiceprint": round(vp_sec, 3),
+            },
         )
 
         return CompletePayload(

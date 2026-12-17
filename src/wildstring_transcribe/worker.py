@@ -20,11 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from wildstring_transcribe import PROTOCOL_VERSION
-from wildstring_transcribe.chunking import probe_duration
+from wildstring_transcribe.chunking import normalize_to_wav16k, probe_duration
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
 from wildstring_transcribe.lyrics_align import (
     LyricsAlignerBackend,
     VocalSeparator,
+    VocalStemCache,
     run_lyrics_alignment_pipeline,
 )
 from wildstring_transcribe.pipeline import (
@@ -66,6 +67,10 @@ _CONTENT_TYPE_EXT = {
 
 class WorkerAuthError(RuntimeError):
     """Raised when the WildString server rejects the worker token."""
+
+
+class WorkerProtocolUpgradeError(RuntimeError):
+    """Raised when the server returns HTTP 426 Upgrade Required for protocol mismatch."""
 
 
 class WorkerJobError(RuntimeError):
@@ -125,6 +130,11 @@ class WorkerConfig:
     job_types: tuple[str, ...] = ("transcribe", "voiceprint_only")
     status_host: str = "127.0.0.1"
     status_port: int = 0
+    enable_after_chunk: bool = True
+    enable_prefetch: bool = False
+    max_chunk_retries: int = 2
+    vocal_cache_enabled: bool = True
+    vocal_cache_dir: Path | None = None
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int]:
@@ -348,6 +358,10 @@ class WildStringWorkerClient:
             headers=self._auth_headers(),
             timeout=self.timeout,
         )
+        if resp.status_code == 426:
+            raise WorkerProtocolUpgradeError(
+                f"Worker protocol v{PROTOCOL_VERSION} rejected (HTTP 426 Upgrade Required): {resp.text}"
+            )
         if resp.status_code in (401, 403):
             raise WorkerAuthError(f"Worker authentication failed (HTTP {resp.status_code})")
         if resp.status_code == 204:
@@ -449,7 +463,7 @@ class WildStringWorkerClient:
                         retryable=True,
                     )
                 return result
-            except WorkerAuthError:
+            except (WorkerAuthError, WorkerProtocolUpgradeError):
                 raise
             except Exception as exc:
                 nas_error = exc
@@ -490,6 +504,10 @@ class WildStringWorkerClient:
                     current_url = urllib.parse.urljoin(current_url, resp.headers["Location"])
                     _validate_http_url(current_url)
                     continue
+                if resp.status_code == 426:
+                    raise WorkerProtocolUpgradeError(
+                        f"Worker protocol v{PROTOCOL_VERSION} rejected on audio download (HTTP 426)"
+                    )
                 if resp.status_code in (401, 403):
                     raise WorkerAuthError(f"NAS audio access denied (HTTP {resp.status_code})")
                 if resp.status_code >= 400:
@@ -609,7 +627,7 @@ class WildStringWorkerClient:
         chunk: int,
         total_chunks: int,
         elapsed_sec: float,
-    ) -> None:
+    ) -> dict[str, Any]:
         try:
             resp = self._nas_client.post(
                 self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/progress"),
@@ -623,6 +641,10 @@ class WildStringWorkerClient:
                 headers=self._auth_headers(),
                 timeout=self.timeout,
             )
+            if resp.status_code == 426:
+                raise WorkerProtocolUpgradeError(
+                    f"Worker protocol v{PROTOCOL_VERSION} rejected on progress (HTTP 426): {resp.text}"
+                )
             if resp.status_code in (401, 403):
                 raise WorkerAuthError(f"Progress update unauthorized (HTTP {resp.status_code})")
             if resp.status_code == 409:
@@ -636,18 +658,22 @@ class WildStringWorkerClient:
                     resp.status_code,
                     resp.text,
                 )
-                return
+                return {}
             if resp.content:
                 try:
                     body = resp.json()
                 except ValueError:
                     body = None
-                if isinstance(body, dict) and body.get("cancelled") is True:
-                    raise JobCancelledError(f"Job {job_id} cancelled by server")
-        except (WorkerAuthError, JobCancelledError):
+                if isinstance(body, dict):
+                    if body.get("cancelled") is True:
+                        raise JobCancelledError(f"Job {job_id} cancelled by server")
+                    return body
+            return {}
+        except (WorkerAuthError, WorkerProtocolUpgradeError, JobCancelledError):
             raise
         except Exception as exc:
             LOGGER.warning("Transient error reporting progress for job %s: %s", job_id, exc)
+            return {}
 
     def complete_job(self, job_id: str, payload: CompletePayload) -> dict[str, Any]:
         resp = self._post_with_retry(
@@ -656,6 +682,10 @@ class WildStringWorkerClient:
             timeout=max(self.timeout, 120.0),
             idempotency_key=f"{job_id}:complete:{self.worker_name}",
         )
+        if resp.status_code == 426:
+            raise WorkerProtocolUpgradeError(
+                f"Worker protocol v{PROTOCOL_VERSION} rejected on complete (HTTP 426): {resp.text}"
+            )
         if resp.status_code in (401, 403):
             raise WorkerAuthError(f"Complete call unauthorized (HTTP {resp.status_code})")
         if resp.status_code == 409:
@@ -688,6 +718,10 @@ class WildStringWorkerClient:
                 timeout=self.timeout,
                 idempotency_key=f"{job_id}:fail:{self.worker_name}",
             )
+            if resp.status_code == 426:
+                raise WorkerProtocolUpgradeError(
+                    f"Worker protocol v{PROTOCOL_VERSION} rejected on fail (HTTP 426): {resp.text}"
+                )
             if resp.status_code >= 400:
                 LOGGER.warning(
                     "Fail report for job %s returned HTTP %s: %s",
@@ -695,6 +729,8 @@ class WildStringWorkerClient:
                     resp.status_code,
                     resp.text,
                 )
+        except WorkerProtocolUpgradeError:
+            raise
         except Exception as exc:
             LOGGER.warning("Failed to report error for job %s: %s", job_id, exc)
 
@@ -716,11 +752,14 @@ class _LeaseHeartbeat:
         job_id: str,
         interval_sec: float,
         cancel_event: threading.Event,
+        *,
+        priority_pending_event: threading.Event | None = None,
     ):
         self._client = client
         self._job_id = job_id
         self._interval = max(1.0, float(interval_sec))
         self._cancel_event = cancel_event
+        self._priority_pending_event = priority_pending_event
         self._lock = threading.Lock()
         self._stage = "downloading"
         self._chunk = 0
@@ -728,6 +767,7 @@ class _LeaseHeartbeat:
         self._started = time.monotonic()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.fatal_error: Exception | None = None
 
     def update(self, stage: str, chunk: int, total_chunks: int) -> None:
         with self._lock:
@@ -750,18 +790,25 @@ class _LeaseHeartbeat:
                 chunk = self._chunk
                 total_chunks = self._total_chunks
             try:
-                self._client.report_progress(
+                resp = self._client.report_progress(
                     self._job_id,
                     stage=stage,
                     chunk=chunk,
                     total_chunks=total_chunks,
                     elapsed_sec=time.monotonic() - self._started,
                 )
+                if (
+                    self._priority_pending_event is not None
+                    and isinstance(resp, dict)
+                    and resp.get("priority_pending") is True
+                ):
+                    self._priority_pending_event.set()
             except JobCancelledError:
                 self._cancel_event.set()
                 self._stop.set()
                 return
-            except WorkerAuthError:
+            except (WorkerAuthError, WorkerProtocolUpgradeError) as exc:
+                self.fatal_error = exc
                 self._cancel_event.set()
                 self._stop.set()
                 return
@@ -770,6 +817,161 @@ class _LeaseHeartbeat:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+
+
+@dataclass(slots=True)
+class _PrefetchedJob:
+    """Single bounded prefetched background podcast job with live lease heartbeat."""
+
+    job: ClaimedJob
+    temp_dir: Path
+    heartbeat: _LeaseHeartbeat
+    cancel_event: threading.Event
+    download: DownloadResult
+    wav16k_path: Path | None
+    duration_sec: float | None
+    download_sec: float
+    preprocess_sec: float
+
+    def cleanup(self) -> None:
+        self.heartbeat.stop()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+
+class _BoundedPrefetcher:
+    """1-slot background prefetcher for podcast jobs (claims via prefetch_only=True)."""
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        client: WildStringWorkerClient,
+        capabilities: dict[str, Any],
+    ) -> None:
+        self._config = config
+        self._client = client
+        self._prefetch_caps = {
+            **capabilities,
+            "prefetch_only": True,
+            "job_types": ["transcribe"],
+        }
+        self._lock = threading.Lock()
+        self._ready: _PrefetchedJob | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self.fatal_error: Exception | None = None
+
+    def trigger(self) -> None:
+        with self._lock:
+            if self._stop.is_set() or self._ready is not None:
+                return
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._run_once,
+                name="worker-prefetch-1slot",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _run_once(self) -> None:
+        try:
+            job = self._client.claim_job(self._prefetch_caps)
+        except (WorkerAuthError, WorkerProtocolUpgradeError) as exc:
+            self.fatal_error = exc
+            return
+        except Exception as exc:
+            LOGGER.debug("Prefetch claim skipped due to transient error: %s", exc)
+            return
+        if job is None or self._stop.is_set():
+            return
+
+        interval = self._config.lease_heartbeat_sec
+        if job.lease_sec > 0:
+            interval = min(interval, max(5.0, job.lease_sec / 3.0))
+        cancel_event = threading.Event()
+        hb = _LeaseHeartbeat(
+            self._client, job.job_id, interval_sec=interval, cancel_event=cancel_event
+        )
+        hb.start()
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-prefetch-{job.job_id}-"))
+        try:
+            t_dl = time.monotonic()
+            download = self._client.download_audio_with_metadata(job, temp_dir)
+            dl_sec = time.monotonic() - t_dl
+            if cancel_event.is_set() or self._stop.is_set():
+                hb.stop()
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return
+            hb.update("chunking", 0, 0)
+            t_prep = time.monotonic()
+            work_dir = temp_dir / "work"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            wav16k, dur_sec = normalize_to_wav16k(download.path, work_dir / "audio_16k.wav")
+            prep_sec = time.monotonic() - t_prep
+            if cancel_event.is_set() or self._stop.is_set():
+                hb.stop()
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return
+            prefetched = _PrefetchedJob(
+                job=job,
+                temp_dir=temp_dir,
+                heartbeat=hb,
+                cancel_event=cancel_event,
+                download=download,
+                wav16k_path=wav16k,
+                duration_sec=dur_sec,
+                download_sec=dl_sec,
+                preprocess_sec=prep_sec,
+            )
+            with self._lock:
+                if self._stop.is_set() or self._ready is not None:
+                    prefetched.cleanup()
+                else:
+                    self._ready = prefetched
+                    LOGGER.info(
+                        "Prefetched podcast job %s (%.1fs audio ready in %.1fs)",
+                        job.job_id,
+                        dur_sec,
+                        dl_sec + prep_sec,
+                    )
+        except (WorkerAuthError, WorkerProtocolUpgradeError) as exc:
+            self.fatal_error = exc
+            hb.stop()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception as exc:
+            error_code, retryable = _classify_job_error(exc)
+            try:
+                self._client.fail_job(
+                    job.job_id, str(exc), error_code=error_code, retryable=retryable
+                )
+            except WorkerProtocolUpgradeError as up_exc:
+                self.fatal_error = up_exc
+            hb.stop()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def has_ready(self) -> bool:
+        with self._lock:
+            return self._ready is not None
+
+    def pop_ready(self) -> _PrefetchedJob | None:
+        with self._lock:
+            item = self._ready
+            self._ready = None
+        if item is not None and item.cancel_event.is_set():
+            item.cleanup()
+            return None
+        return item
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        with self._lock:
+            item = self._ready
+            self._ready = None
+        if item is not None:
+            item.cleanup()
 
 
 def process_claimed_job(
@@ -783,18 +985,34 @@ def process_claimed_job(
     status_tracker: WorkerStatusTracker | None = None,
     lyrics_separator: VocalSeparator | None = None,
     lyrics_aligner: LyricsAlignerBackend | None = None,
+    vocal_cache: VocalStemCache | None = None,
+    capabilities: dict[str, Any] | None = None,
+    allow_after_chunk: bool = False,
+    prefetched: _PrefetchedJob | None = None,
+    on_start_prefetch: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Download audio, execute transcribe or voiceprint_only pipeline, and submit completion."""
+    """Download audio, execute transcribe/voiceprint_only/lyrics_align, and submit completion."""
     interval = config.lease_heartbeat_sec
     if job.lease_sec > 0:
         interval = min(interval, max(5.0, job.lease_sec / 3.0))
 
-    cancel_event = threading.Event()
-    heartbeat = _LeaseHeartbeat(
-        client, job.job_id, interval_sec=interval, cancel_event=cancel_event
-    )
-    heartbeat.start()
-    temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-job-{job.job_id}-"))
+    priority_pending_event = threading.Event()
+    if prefetched is not None:
+        cancel_event = prefetched.cancel_event
+        heartbeat = prefetched.heartbeat
+        heartbeat._priority_pending_event = priority_pending_event
+        temp_dir = prefetched.temp_dir
+    else:
+        cancel_event = threading.Event()
+        heartbeat = _LeaseHeartbeat(
+            client,
+            job.job_id,
+            interval_sec=interval,
+            cancel_event=cancel_event,
+            priority_pending_event=priority_pending_event,
+        )
+        heartbeat.start()
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-job-{job.job_id}-"))
 
     try:
         if job.job_type == "voiceprint_only":
@@ -838,34 +1056,51 @@ def process_claimed_job(
             )
 
         LOGGER.info(
-            "Claimed job %s (type=%s, episode=%s, fetch_mode=%s, duration=%s)",
+            "Claimed job %s (type=%s, target=%s, fetch_mode=%s, duration=%s, prefetched=%s)",
             job.job_id,
             job.job_type,
-            job.episode_id or "-",
+            job.track_id or job.episode_id or "-",
             job.audio_fetch_mode,
             f"{job.audio_duration_sec:.0f}s" if job.audio_duration_sec else "unknown",
+            prefetched is not None,
         )
         if status_tracker is not None:
             status_tracker.mark_job_claimed(
                 job_id=job.job_id,
-                episode_id=job.episode_id,
+                episode_id=job.track_id or job.episode_id,
                 job_type=job.job_type,
                 fetch_mode=job.audio_fetch_mode,
                 audio_duration_sec=job.audio_duration_sec,
             )
-        dl_started = time.monotonic()
-        download = client.download_audio_with_metadata(job, temp_dir)
+
+        if prefetched is not None:
+            download = prefetched.download
+            dl_sec = prefetched.download_sec
+            pre_wav = prefetched.wav16k_path
+            pre_dur = prefetched.duration_sec
+            initial_stages: dict[str, float] = {
+                "download": round(dl_sec, 3),
+                "preprocess": round(prefetched.preprocess_sec, 3),
+            }
+        else:
+            dl_started = time.monotonic()
+            download = client.download_audio_with_metadata(job, temp_dir)
+            dl_sec = time.monotonic() - dl_started
+            pre_wav = None
+            pre_dur = None
+            initial_stages = {"download": round(dl_sec, 3)}
+
         if status_tracker is not None:
             status_tracker.mark_job_downloaded(
                 audio_source=download.audio_source,
                 downloaded_bytes=download.downloaded_bytes,
             )
         LOGGER.info(
-            "Downloaded audio for job %s via %s (%.2f MiB in %.1fs)",
+            "Audio ready for job %s via %s (%.2f MiB in %.1fs)",
             job.job_id,
             download.audio_source,
             download.downloaded_bytes / (1024 * 1024),
-            time.monotonic() - dl_started,
+            dl_sec,
         )
         reported_sha256 = download.sha256 if download.audio_source != "nas_compact" else None
 
@@ -878,16 +1113,133 @@ def process_claimed_job(
                     total_chunks=total_chunks,
                 )
             try:
-                client.report_progress(
+                resp = client.report_progress(
                     job.job_id,
                     stage=stage,
                     chunk=chunk,
                     total_chunks=total_chunks,
                     elapsed_sec=elapsed_sec,
                 )
+                if isinstance(resp, dict) and resp.get("priority_pending") is True:
+                    priority_pending_event.set()
             except JobCancelledError:
                 cancel_event.set()
                 raise
+            if (
+                on_start_prefetch is not None
+                and stage == "transcribing"
+                and (total_chunks <= 2 or chunk >= max(1, total_chunks - 2))
+            ):
+                on_start_prefetch()
+
+        def on_chunk_boundary(done_idx: int, total_chunks: int) -> None:
+            if (
+                not allow_after_chunk
+                or not priority_pending_event.is_set()
+                or cancel_event.is_set()
+                or lyrics_aligner is None
+                or capabilities is None
+            ):
+                return
+            priority_pending_event.clear()
+            LOGGER.info(
+                "Priority lyrics pending at chunk boundary %d/%d; checking queue while keeping job %s lease alive",
+                done_idx,
+                total_chunks,
+                job.job_id,
+            )
+            priority_caps = {
+                **capabilities,
+                "priority_only": True,
+                "job_types": ["lyrics_align"],
+            }
+            try:
+                priority_job = client.claim_job(priority_caps)
+            except (WorkerAuthError, WorkerProtocolUpgradeError):
+                raise
+            except Exception as exc:
+                LOGGER.warning(
+                    "Transient error during priority claim at chunk %d/%d; resuming podcast job %s: %s",
+                    done_idx,
+                    total_chunks,
+                    job.job_id,
+                    exc,
+                )
+                return
+            if priority_job is None:
+                LOGGER.info("Priority claim returned 204; resuming podcast job %s", job.job_id)
+                return
+            if priority_job.job_type != "lyrics_align":
+                LOGGER.warning(
+                    "Priority claim returned unexpected job_type=%s; releasing and resuming podcast job %s",
+                    priority_job.job_type,
+                    job.job_id,
+                )
+                client.fail_job(
+                    priority_job.job_id,
+                    f"Unexpected job_type={priority_job.job_type!r} for priority_only lyrics claim",
+                    error_code="unsupported_job_type",
+                    retryable=True,
+                )
+                return
+
+            # Release transcription model VRAM before running Demucs + CTC alignment.
+            if transcriber is not None:
+                transcriber.unload()
+            try:
+                process_claimed_job(
+                    priority_job,
+                    config,
+                    client,
+                    None,
+                    runtime,
+                    voiceprint_extractor=None,
+                    status_tracker=status_tracker,
+                    lyrics_separator=lyrics_separator,
+                    lyrics_aligner=lyrics_aligner,
+                    vocal_cache=vocal_cache,
+                    capabilities=capabilities,
+                    allow_after_chunk=False,
+                )
+            except (WorkerAuthError, WorkerProtocolUpgradeError):
+                raise
+            except JobCancelledError as exc:
+                LOGGER.info("Priority job %s cancelled: %s", priority_job.job_id, exc)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Priority job %s failed during preemption: %s", priority_job.job_id, exc
+                )
+            finally:
+                if lyrics_separator is not None:
+                    lyrics_separator.unload()
+                lyrics_aligner.unload()
+                if status_tracker is not None:
+                    status_tracker.mark_job_claimed(
+                        job_id=job.job_id,
+                        episode_id=job.episode_id,
+                        job_type=job.job_type,
+                        fetch_mode=job.audio_fetch_mode,
+                        audio_duration_sec=job.audio_duration_sec,
+                    )
+                    status_tracker.mark_job_progress(
+                        stage="transcribing",
+                        chunk=done_idx,
+                        total_chunks=total_chunks,
+                    )
+
+            if heartbeat.fatal_error is not None:
+                raise heartbeat.fatal_error
+            if cancel_event.is_set():
+                raise JobCancelledError(
+                    f"Podcast job {job.job_id} lease lost or cancelled during priority preemption"
+                )
+            LOGGER.info(
+                "Resuming podcast job %s from chunk %d/%d after priority lyrics job %s",
+                job.job_id,
+                done_idx + 1,
+                total_chunks,
+                priority_job.job_id,
+            )
 
         if job.job_type == "voiceprint_only":
             if voiceprint_extractor is None:
@@ -912,6 +1264,7 @@ def process_claimed_job(
                 audio_sha256=reported_sha256,
                 expected_duration_sec=job.audio_duration_sec,
             )
+            payload.metrics.stage_seconds["download"] = round(dl_sec, 3)
         elif job.job_type == "lyrics_align":
             if lyrics_aligner is None or not job.lyrics_text:
                 raise WorkerJobError(
@@ -919,24 +1272,36 @@ def process_claimed_job(
                     error_code="unsupported_job_type",
                     retryable=False,
                 )
-            lyrics_res = run_lyrics_alignment_pipeline(
-                download.path,
-                job.lyrics_text,
-                runtime,
-                separator=lyrics_separator,
-                aligner=lyrics_aligner,
-                title=job.track_title,
-                artists=job.track_artists,
-                language=job.language,
-                bilingual_interleaved=job.lyrics_bilingual_interleaved,
-                lead_ms=job.lyrics_lead_ms,
-                work_dir=temp_dir / "work",
-                progress_callback=on_progress,
-                cancel_event=cancel_event,
-                audio_source=download.audio_source,
-                downloaded_bytes=download.downloaded_bytes,
-            )
-            elapsed_total = max(1e-6, lyrics_res.metrics.elapsed_sec)
+            try:
+                lyrics_res = run_lyrics_alignment_pipeline(
+                    download.path,
+                    job.lyrics_text,
+                    runtime,
+                    separator=lyrics_separator,
+                    aligner=lyrics_aligner,
+                    title=job.track_title,
+                    artists=job.track_artists,
+                    language=job.language,
+                    bilingual_interleaved=job.lyrics_bilingual_interleaved,
+                    line_ids=job.lyrics_line_ids or None,
+                    lyrics_mode=job.lyrics_mode,
+                    lead_ms=job.lyrics_lead_ms,
+                    work_dir=temp_dir / "work",
+                    progress_callback=on_progress,
+                    cancel_event=cancel_event,
+                    audio_source=download.audio_source,
+                    downloaded_bytes=download.downloaded_bytes,
+                    audio_sha256=download.sha256,
+                    vocal_cache=vocal_cache,
+                    initial_stage_seconds=initial_stages,
+                )
+            except ValueError as exc:
+                raise WorkerJobError(
+                    str(exc),
+                    error_code="invalid_lyrics_line_ids",
+                    retryable=False,
+                ) from exc
+            elapsed_total = max(1e-6, lyrics_res.metrics.elapsed_sec + dl_sec)
             payload = CompletePayload(
                 protocol_version=PROTOCOL_VERSION,
                 job_type="lyrics_align",
@@ -959,6 +1324,7 @@ def process_claimed_job(
                     audio_source=download.audio_source,
                     downloaded_bytes=download.downloaded_bytes,
                     audio_sha256=reported_sha256,
+                    stage_seconds=dict(lyrics_res.metrics.stage_seconds),
                 ),
                 worker_name=config.worker_name,
                 lyrics_result=lyrics_res.to_protocol_dict(),
@@ -991,25 +1357,44 @@ def process_claimed_job(
                 expected_duration_sec=job.audio_duration_sec,
                 language=job.language,
                 extra_options=job.extra_options,
+                job_id=job.job_id,
+                checkpoint_path=temp_dir / "work" / "checkpoint.json",
+                max_chunk_retries=config.max_chunk_retries,
+                on_chunk_boundary=on_chunk_boundary if allow_after_chunk else None,
+                pre_normalized_wav16k=pre_wav,
+                pre_normalized_duration_sec=pre_dur,
+                initial_stage_seconds=initial_stages,
             )
+
+        if heartbeat.fatal_error is not None:
+            raise heartbeat.fatal_error
+        if cancel_event.is_set():
+            raise JobCancelledError(f"Job {job.job_id} cancelled before upload")
+
+        upload_started = time.monotonic()
         result = client.complete_job(job.job_id, payload)
+        upload_sec = time.monotonic() - upload_started
+        payload.metrics.stage_seconds["upload"] = round(upload_sec, 3)
+
         if status_tracker is not None:
             status_tracker.mark_job_finished(
                 status="completed",
                 segments=len(payload.segments),
                 clusters=len(payload.cluster_embeddings),
                 cue_seeds=len(payload.cue_seeds),
-                elapsed_sec=payload.metrics.elapsed_sec,
+                elapsed_sec=payload.metrics.elapsed_sec + upload_sec,
                 rtf=payload.metrics.realtime_factor,
                 audio_source=download.audio_source,
             )
         LOGGER.info(
-            "Completed job %s: segments=%d, clusters=%d, cue_seeds=%d, elapsed=%.1fs, rtf=%.2fx",
+            "Completed job %s (type=%s): segments=%d, clusters=%d, cue_seeds=%d, elapsed=%.1fs, upload=%.2fs, rtf=%.2fx",
             job.job_id,
+            job.job_type,
             len(payload.segments),
             len(payload.cluster_embeddings),
             len(payload.cue_seeds),
             payload.metrics.elapsed_sec,
+            upload_sec,
             payload.metrics.realtime_factor,
         )
         return result
@@ -1017,7 +1402,7 @@ def process_claimed_job(
         if status_tracker is not None:
             status_tracker.mark_job_finished(status="cancelled", error=str(exc))
         raise
-    except WorkerAuthError as exc:
+    except (WorkerAuthError, WorkerProtocolUpgradeError) as exc:
         if status_tracker is not None:
             status_tracker.mark_job_finished(status="auth_error", error=str(exc))
         raise
@@ -1077,7 +1462,14 @@ def run_worker_loop(
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
-    capabilities = {
+    can_after_chunk = bool(
+        config.enable_after_chunk
+        and "transcribe" in effective_job_types
+        and "lyrics_align" in effective_job_types
+        and engine is not None
+        and lyrics_aligner is not None
+    )
+    capabilities: dict[str, Any] = {
         "job_types": effective_job_types,
         "engines": [engine.engine_id] if engine is not None else [],
         "engine": engine.engine_id if engine is not None else None,
@@ -1103,9 +1495,23 @@ def run_worker_loop(
             lyrics_separator.separator_id if lyrics_separator is not None else None
         ),
     }
+    if can_after_chunk:
+        capabilities["after_chunk"] = True
+
+    vocal_cache = (
+        VocalStemCache(cache_dir=config.vocal_cache_dir)
+        if (config.vocal_cache_enabled and lyrics_aligner is not None)
+        else None
+    )
+    prefetcher = (
+        _BoundedPrefetcher(config, client, capabilities)
+        if (config.enable_prefetch and not config.once and "transcribe" in effective_job_types)
+        else None
+    )
 
     last_active = time.monotonic()
     models_active = False
+    active_model_family: str | None = None
 
     tracker = WorkerStatusTracker(
         worker_name=config.worker_name,
@@ -1133,7 +1539,7 @@ def run_worker_loop(
         LOGGER.info("Local status dashboard listening on %s", status_server.url)
 
     def _unload_all() -> None:
-        nonlocal models_active
+        nonlocal models_active, active_model_family
         if engine is not None:
             engine.unload()
         if voiceprint_extractor is not None:
@@ -1143,13 +1549,29 @@ def run_worker_loop(
         if lyrics_aligner is not None:
             lyrics_aligner.unload()
         models_active = False
+        active_model_family = None
         tracker.mark_models_unloaded()
 
+    def _prepare_model_family(target_family: str) -> None:
+        nonlocal active_model_family
+        if active_model_family is not None and active_model_family != target_family:
+            if active_model_family == "transcribe" and engine is not None:
+                engine.unload()
+            elif active_model_family == "lyrics_align":
+                if lyrics_separator is not None:
+                    lyrics_separator.unload()
+                if lyrics_aligner is not None:
+                    lyrics_aligner.unload()
+        active_model_family = target_family
+
     LOGGER.info(
-        "Worker '%s' started (server=%s, job_types=%s, engine=%s, device=%s/%s, voiceprint=%s, poll=%.0fs)",
+        "Worker '%s' started (proto=v%d, server=%s, job_types=%s, after_chunk=%s, prefetch=%s, engine=%s, device=%s/%s, voiceprint=%s, poll=%.0fs)",
         config.worker_name,
+        PROTOCOL_VERSION,
         config.server_url,
         ",".join(effective_job_types),
+        can_after_chunk,
+        prefetcher is not None,
         engine.engine_id if engine is not None else "none",
         runtime.device,
         runtime.dtype,
@@ -1157,36 +1579,62 @@ def run_worker_loop(
         config.poll_interval_sec,
     )
     consecutive_claim_errors = 0
+    consecutive_job_failures = 0
     try:
         while not stop.is_set():
-            try:
-                job = client.claim_job(capabilities)
-                consecutive_claim_errors = 0
-            except WorkerAuthError:
-                raise
-            except Exception as exc:
-                consecutive_claim_errors += 1
-                tracker.mark_claim_error(str(exc), consecutive_claim_errors)
-                LOGGER.warning(
-                    "Transient claim error (attempt %d): %s",
-                    consecutive_claim_errors,
-                    exc,
-                )
-                if config.once:
+            if prefetcher is not None and prefetcher.fatal_error is not None:
+                raise prefetcher.fatal_error
+
+            prefetched_item: _PrefetchedJob | None = None
+            job: ClaimedJob | None = None
+            if prefetcher is not None and prefetcher.has_ready():
+                if "lyrics_align" in effective_job_types and lyrics_aligner is not None:
+                    priority_caps = {
+                        **capabilities,
+                        "priority_only": True,
+                        "job_types": ["lyrics_align"],
+                    }
+                    try:
+                        job = client.claim_job(priority_caps)
+                    except (WorkerAuthError, WorkerProtocolUpgradeError):
+                        raise
+                    except Exception as exc:
+                        LOGGER.debug("Priority check before prefetched job failed: %s", exc)
+                if job is None:
+                    prefetched_item = prefetcher.pop_ready()
+                    if prefetched_item is not None:
+                        job = prefetched_item.job
+            if job is None:
+                try:
+                    job = client.claim_job(capabilities)
+                    consecutive_claim_errors = 0
+                except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
-                backoff = min(
-                    60.0,
-                    max(1.0, config.poll_interval_sec)
-                    * (2 ** min(consecutive_claim_errors - 1, 3)),
-                )
-                if sleep_fn is not None:
-                    sleep_fn(backoff)
-                else:
-                    stop.wait(timeout=backoff)
-                continue
+                except Exception as exc:
+                    consecutive_claim_errors += 1
+                    tracker.mark_claim_error(str(exc), consecutive_claim_errors)
+                    LOGGER.warning(
+                        "Transient claim error (attempt %d): %s",
+                        consecutive_claim_errors,
+                        exc,
+                    )
+                    if config.once:
+                        raise
+                    backoff = min(
+                        60.0,
+                        max(1.0, config.poll_interval_sec)
+                        * (2 ** min(consecutive_claim_errors - 1, 3)),
+                    )
+                    if sleep_fn is not None:
+                        sleep_fn(backoff)
+                    else:
+                        stop.wait(timeout=backoff)
+                    continue
 
             if job is not None:
                 models_active = True
+                if job.job_type in {"transcribe", "lyrics_align"}:
+                    _prepare_model_family(job.job_type)
                 try:
                     process_claimed_job(
                         job,
@@ -1198,13 +1646,39 @@ def run_worker_loop(
                         status_tracker=tracker,
                         lyrics_separator=lyrics_separator,
                         lyrics_aligner=lyrics_aligner,
+                        vocal_cache=vocal_cache,
+                        capabilities=capabilities,
+                        allow_after_chunk=can_after_chunk,
+                        prefetched=prefetched_item,
+                        on_start_prefetch=(
+                            prefetcher.trigger
+                            if (prefetcher is not None and job.job_type == "transcribe")
+                            else None
+                        ),
                     )
-                except WorkerAuthError:
+                    consecutive_job_failures = 0
+                except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
                 except JobCancelledError as exc:
                     LOGGER.info("Job %s stopped by server: %s", job.job_id, exc)
                 except Exception as exc:
+                    consecutive_job_failures += 1
                     LOGGER.exception("Job %s failed: %s", job.job_id, exc)
+                    if not config.once and consecutive_job_failures >= 2:
+                        fail_backoff = min(
+                            60.0,
+                            max(1.0, config.poll_interval_sec)
+                            * (2 ** min(consecutive_job_failures - 2, 3)),
+                        )
+                        LOGGER.warning(
+                            "Backing off %.1fs after %d consecutive job failures",
+                            fail_backoff,
+                            consecutive_job_failures,
+                        )
+                        if sleep_fn is not None:
+                            sleep_fn(fail_backoff)
+                        else:
+                            stop.wait(timeout=fail_backoff)
                 finally:
                     last_active = time.monotonic()
                 if config.once:
@@ -1226,6 +1700,8 @@ def run_worker_loop(
 
         return 0
     finally:
+        if prefetcher is not None:
+            prefetcher.shutdown()
         tracker.mark_stopped()
         if status_server is not None:
             status_server.stop()

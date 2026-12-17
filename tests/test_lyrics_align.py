@@ -17,8 +17,10 @@ from wildstring_transcribe.lyrics_align import (
     LYRICS_BUNDLE_SCHEMA,
     AlignedLyricLine,
     AlignedWord,
+    DemucsVocalSeparator,
     NoneVocalSeparator,
     ParsedLyricLine,
+    VocalStemCache,
     _interpolate_oov_line_words,
     compute_calibration_summary,
     detect_lyric_language,
@@ -339,3 +341,187 @@ def test_interpolate_oov_line_words_preserves_rare_hanzi() -> None:
     interpolated = _interpolate_oov_line_words(slots)
     assert [w.text for w in interpolated] == ["罗", "刹", "国"]
     assert 14930 <= interpolated[1].start_ms <= interpolated[1].end_ms <= 15130
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required",
+)
+def test_strict_lyrics_line_ids_preserves_order_duplicates_chorus_and_diagnostics(
+    tmp_path: Path,
+) -> None:
+    # Calibrate mode input with:
+    # 1) credit-like text that MUST NOT be filtered when line_ids are provided
+    # 2) two lines sharing the exact same millisecond timestamp (MUST NOT collapse as translation)
+    # 3) repeated chorus lines with distinct line_ids
+    # 4) non-monotonic old timestamp that MUST NOT be re-sorted
+    lrc = "\n".join(
+        [
+            "[00:05.125]作词：不要过滤我",
+            "[00:10.000]同时间第一句",
+            "[00:10.000]同时间第二句",
+            "[00:15.500]重复副歌一句",
+            "[00:12.000]重复副歌一句",
+        ]
+    )
+    line_ids = ["ln-0", "ln-1", "ln-2", "ln-3", "ln-4"]
+
+    parsed = parse_input_lyrics(lrc, line_ids=line_ids)
+    assert parsed.metadata_lines == []
+    assert parsed.had_timestamps is True
+    assert len(parsed.sung_lines) == 5
+    assert [ln.line_id for ln in parsed.sung_lines] == line_ids
+    assert [ln.display_text for ln in parsed.sung_lines] == [
+        "作词：不要过滤我",
+        "同时间第一句",
+        "同时间第二句",
+        "重复副歌一句",
+        "重复副歌一句",
+    ]
+    assert [ln.old_time_ms for ln in parsed.sung_lines] == [5125, 10000, 10000, 15500, 12000]
+    assert all(ln.translation is None for ln in parsed.sung_lines)
+
+    # Mismatched line_ids length raises ValueError
+    with pytest.raises(ValueError, match="lyrics_line_ids count"):
+        parse_input_lyrics(lrc, line_ids=["ln-0", "ln-1"])
+
+    wav = _write_sine_wav(tmp_path / "strict.wav", duration_sec=20.0)
+
+    class _StrictStubAligner:
+        aligner_id = "stub-strict"
+
+        def align(self, _wav: Path, lines: list[ParsedLyricLine], **_kw):
+            out = [
+                AlignedLyricLine(
+                    text=ln.display_text,
+                    time_ms=1000 + i * 3000,
+                    end_ms=3000 + i * 3000,
+                    words=[
+                        AlignedWord(
+                            text=ln.display_text[0],
+                            start_ms=1000 + i * 3000,
+                            end_ms=1500 + i * 3000,
+                            confidence=0.92,
+                        )
+                    ],
+                    confidence=0.92,
+                    old_time_ms=ln.old_time_ms,
+                    line_id=ln.line_id,
+                )
+                for i, ln in enumerate(lines)
+            ]
+            return out, "stub-ctc"
+
+        def unload(self) -> None:
+            return None
+
+    res = run_lyrics_alignment_pipeline(
+        wav,
+        lrc,
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+        separator=NoneVocalSeparator(),
+        aligner=_StrictStubAligner(),
+        line_ids=line_ids,
+        lyrics_mode="calibrate",
+        lead_ms=0,
+    )
+    proto = res.to_protocol_dict()
+    assert len(proto["bundle"]["lines"]) == 5
+    assert len(proto["line_diagnostics"]) == 5
+    assert [d["line_id"] for d in proto["line_diagnostics"]] == line_ids
+    assert [ln["text"] for ln in proto["bundle"]["lines"]] == [
+        "作词：不要过滤我",
+        "同时间第一句",
+        "同时间第二句",
+        "重复副歌一句",
+        "重复副歌一句",
+    ]
+    assert "separating" in proto["metrics"]["stage_seconds"]
+    assert "aligning" in proto["metrics"]["stage_seconds"]
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required",
+)
+def test_vocal_stem_cache_hit_miss_lru_and_demucs_unload(tmp_path: Path) -> None:
+    cache = VocalStemCache(cache_dir=tmp_path / "vcache", max_entries=2, ttl_sec=60.0)
+    wav = _write_sine_wav(tmp_path / "song.wav", duration_sec=4.0)
+
+    class _CountingSeparator:
+        separator_id = "demucs:htdemucs"
+        model_name = "htdemucs"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def separate_vocals(
+            self, audio_path: Path, work_dir: Path, sample_rate: int = 16000
+        ) -> Path:
+            _ = sample_rate
+            self.calls += 1
+            work_dir.mkdir(parents=True, exist_ok=True)
+            out_wav = work_dir / "vocals_16k.wav"
+            shutil.copy2(audio_path, out_wav)
+            return out_wav
+
+        def unload(self) -> None:
+            return None
+
+    class _MiniAligner:
+        aligner_id = "stub"
+
+        def align(self, _wav: Path, lines: list[ParsedLyricLine], **_kw):
+            return (
+                [
+                    AlignedLyricLine(
+                        text=ln.display_text,
+                        time_ms=500,
+                        end_ms=2000,
+                        confidence=0.9,
+                        line_id=ln.line_id,
+                    )
+                    for ln in lines
+                ],
+                "stub-ctc",
+            )
+
+        def unload(self) -> None:
+            return None
+
+    sep = _CountingSeparator()
+    rt = WorkerRuntime("cpu", "float32", 180.0, "cpu")
+    r1 = run_lyrics_alignment_pipeline(
+        wav,
+        "第一句歌词",
+        rt,
+        separator=sep,
+        aligner=_MiniAligner(),
+        line_ids=["l-1"],
+        audio_sha256="sha-song-1",
+        vocal_cache=cache,
+    )
+    r2 = run_lyrics_alignment_pipeline(
+        wav,
+        "第一句歌词",
+        rt,
+        separator=sep,
+        aligner=_MiniAligner(),
+        line_ids=["l-1"],
+        audio_sha256="sha-song-1",
+        vocal_cache=cache,
+    )
+    assert sep.calls == 1
+    assert r1.metrics.vocal_cache_hit is False
+    assert r2.metrics.vocal_cache_hit is True
+
+    # LRU eviction keeps at most max_entries=2
+    cache.put(cache.make_key("sha-a", separator_id="demucs", model_name="htdemucs"), wav)
+    cache.put(cache.make_key("sha-b", separator_id="demucs", model_name="htdemucs"), wav)
+    assert len(list((tmp_path / "vcache").glob("*.wav"))) <= 2
+
+    # DemucsVocalSeparator.unload clears in-process model state cleanly
+    demucs_sep = DemucsVocalSeparator(device="cpu")
+    demucs_sep._model = object()
+    demucs_sep.unload()
+    assert demucs_sep._model is None

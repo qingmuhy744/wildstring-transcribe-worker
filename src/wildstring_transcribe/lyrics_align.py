@@ -8,8 +8,11 @@ enhanced LRC (ELRC), and drift-calibration diagnostics.
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,7 +27,12 @@ import numpy as np
 import soundfile as sf
 
 from wildstring_transcribe.chunking import normalize_to_wav16k
-from wildstring_transcribe.runtime import WorkerRuntime, clear_device_cache, get_peak_vram_mib
+from wildstring_transcribe.runtime import (
+    WorkerRuntime,
+    clear_device_cache,
+    default_cache_dir,
+    get_peak_vram_mib,
+)
 from wildstring_transcribe.schemas import JobCancelledError
 
 LOGGER = logging.getLogger(__name__)
@@ -72,6 +80,7 @@ class ParsedLyricLine:
     is_metadata: bool
     old_time_ms: int | None = None
     translation: str | None = None
+    line_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -113,6 +122,7 @@ class AlignedLyricLine:
     low_confidence: bool = False
     old_time_ms: int | None = None
     translation: str | None = None
+    line_id: str | None = None
 
     def to_wildstring_line(self) -> dict[str, Any]:
         row: dict[str, Any] = {
@@ -166,6 +176,8 @@ class LyricsAlignmentMetrics:
     peak_vram_mib: int | None = None
     audio_source: str = "local"
     downloaded_bytes: int | None = None
+    vocal_cache_hit: bool = False
+    stage_seconds: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -182,11 +194,16 @@ class LyricsAlignmentMetrics:
             "low_confidence_lines": int(self.low_confidence_lines),
             "device": self.device,
             "audio_source": self.audio_source,
+            "vocal_cache_hit": bool(self.vocal_cache_hit),
         }
         if self.peak_vram_mib is not None:
             out["peak_vram_mib"] = int(self.peak_vram_mib)
         if self.downloaded_bytes is not None:
             out["downloaded_bytes"] = int(self.downloaded_bytes)
+        if self.stage_seconds:
+            out["stage_seconds"] = {
+                str(k): round(float(v), 3) for k, v in self.stage_seconds.items()
+            }
         return out
 
 
@@ -228,26 +245,29 @@ class LyricsAlignmentResult:
         return bundle
 
     def to_protocol_dict(self) -> dict[str, Any]:
-        """Serialize for Worker Protocol v1 `complete` payload (`lyrics_result`)."""
+        """Serialize for Worker Protocol v2 `complete` payload (`lyrics_result`)."""
+        diagnostics: list[dict[str, Any]] = []
+        for i, line in enumerate(self.lines):
+            row: dict[str, Any] = {
+                "index": i,
+                "time_ms": line.time_ms,
+                "end_ms": line.end_ms,
+                "text": line.text,
+                "confidence": round(float(line.confidence), 3),
+                "low_confidence": bool(line.low_confidence),
+                "old_time_ms": line.old_time_ms,
+                "offset_ms": (
+                    line.time_ms - line.old_time_ms if line.old_time_ms is not None else None
+                ),
+            }
+            if line.line_id is not None:
+                row["line_id"] = line.line_id
+            diagnostics.append(row)
         return {
             "bundle": self.to_wildstring_bundle(),
             "lrc": export_lrc(self),
             "enhanced_lrc": export_enhanced_lrc(self),
-            "line_diagnostics": [
-                {
-                    "index": i,
-                    "time_ms": line.time_ms,
-                    "end_ms": line.end_ms,
-                    "text": line.text,
-                    "confidence": round(float(line.confidence), 3),
-                    "low_confidence": bool(line.low_confidence),
-                    "old_time_ms": line.old_time_ms,
-                    "offset_ms": (
-                        line.time_ms - line.old_time_ms if line.old_time_ms is not None else None
-                    ),
-                }
-                for i, line in enumerate(self.lines)
-            ],
+            "line_diagnostics": diagnostics,
             "calibration": self.calibration.to_dict() if self.calibration is not None else None,
             "metrics": self.metrics.to_dict(),
         }
@@ -305,8 +325,54 @@ def parse_input_lyrics(
     title: str | None = None,
     artists: list[str] | None = None,
     bilingual_interleaved: bool = False,
+    line_ids: list[str] | None = None,
 ) -> ParsedLyricsInput:
-    """Parse plain static lyrics or LRC text while separating metadata from sung lines."""
+    """Parse plain static lyrics or LRC text while separating metadata from sung lines.
+
+    When `line_ids` is provided (Worker Protocol v2 server-dispatched pure sung lines),
+    preserves exact input line count, order, original text, repeated choruses, and
+    duplicate-timestamp lines without filtering, re-sorting, or guessing translations.
+    """
+    if line_ids is not None and len(line_ids) > 0:
+        non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(non_empty) != len(line_ids):
+            raise ValueError(
+                f"lyrics_line_ids count ({len(line_ids)}) does not match lyrics_text lines ({len(non_empty)})"
+            )
+        had_timestamps = False
+        strict_lines: list[ParsedLyricLine] = []
+        for idx, (raw_line, lid) in enumerate(zip(non_empty, line_ids, strict=True)):
+            first_match = _LRC_TS_RE.search(raw_line)
+            old_ts: int | None = None
+            if first_match is not None:
+                had_timestamps = True
+                old_ts = _parse_lrc_timestamp_ms(
+                    first_match.group(1),
+                    first_match.group(2),
+                    first_match.group(3),
+                )
+            body = _LRC_TS_RE.sub("", raw_line)
+            body = _LRC_WORD_TAG_RE.sub("", body).strip()
+            align_text = _SPEAKER_PREFIX_RE.sub("", body).strip()
+            strict_lines.append(
+                ParsedLyricLine(
+                    index=idx,
+                    raw_text=raw_line,
+                    display_text=body,
+                    align_text=align_text,
+                    is_metadata=False,
+                    old_time_ms=old_ts,
+                    translation=None,
+                    line_id=lid,
+                )
+            )
+        return ParsedLyricsInput(
+            lrc_tags={},
+            metadata_lines=[],
+            sung_lines=strict_lines,
+            had_timestamps=had_timestamps,
+        )
+
     lrc_tags: dict[str, str] = {}
     raw_entries: list[tuple[int | None, str]] = []
     had_timestamps = False
@@ -576,14 +642,133 @@ class NoneVocalSeparator:
         return None
 
 
+class VocalStemCache:
+    """Bounded short-term disk cache for separated 16 kHz vocal stems keyed by audio + model."""
+
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        *,
+        max_entries: int = 8,
+        ttl_sec: float = 3600.0,
+    ) -> None:
+        self.cache_dir = (
+            Path(cache_dir) if cache_dir is not None else default_cache_dir() / "vocal_stems"
+        )
+        self.max_entries = max(1, int(max_entries))
+        self.ttl_sec = max(60.0, float(ttl_sec))
+        self._lock = threading.Lock()
+
+    def make_key(
+        self,
+        audio_sha256: str,
+        *,
+        separator_id: str,
+        model_name: str,
+        sample_rate: int = 16000,
+    ) -> str:
+        raw = f"{audio_sha256.strip().lower()}|{separator_id}|{model_name}|{sample_rate}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def get(self, key: str, dest_path: Path) -> Path | None:
+        with self._lock:
+            cached = self.cache_dir / f"{key}.wav"
+            if not cached.is_file():
+                return None
+            try:
+                age = time.time() - cached.stat().st_mtime
+                if age > self.ttl_sec:
+                    cached.unlink(missing_ok=True)
+                    return None
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached, dest_path)
+                os.utime(cached, None)
+                return dest_path
+            except OSError:
+                return None
+
+    def put(self, key: str, src_wav: Path) -> None:
+        if not src_wav.is_file():
+            return
+        with self._lock:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            dest = self.cache_dir / f"{key}.wav"
+            tmp = self.cache_dir / f"{key}.wav.tmp"
+            try:
+                shutil.copy2(src_wav, tmp)
+                os.replace(tmp, dest)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                return
+            self._evict_locked()
+
+    def _evict_locked(self) -> None:
+        now = time.time()
+        entries: list[tuple[float, Path]] = []
+        for path in self.cache_dir.glob("*.wav"):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if (now - mtime) > self.ttl_sec:
+                path.unlink(missing_ok=True)
+            else:
+                entries.append((mtime, path))
+        if len(entries) <= self.max_entries:
+            return
+        entries.sort(key=lambda item: item[0])
+        for _, victim in entries[: len(entries) - self.max_entries]:
+            victim.unlink(missing_ok=True)
+
+
 class DemucsVocalSeparator:
-    """Demucs (`htdemucs`) GPU/CPU two-stem vocal separator."""
+    """In-process reusable Demucs (`htdemucs`) GPU/CPU two-stem vocal separator."""
 
     separator_id = "demucs"
 
     def __init__(self, *, model_name: str = "htdemucs", device: str = "auto") -> None:
         self.model_name = model_name
         self.device = device
+        self._model: Any = None
+        self._torch: Any = None
+        self._demucs_device: str | None = None
+        self.last_load_sec: float = 0.0
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def _resolve_demucs_device(self) -> str:
+        if self.device.startswith("cuda"):
+            return self.device
+        if self.device == "mps":
+            return "mps"
+        return "cpu"
+
+    def _ensure_loaded(self) -> bool:
+        if self._model is not None:
+            return True
+        try:
+            import torch
+            from demucs.pretrained import get_model
+        except ImportError:
+            return False
+        started = time.monotonic()
+        demucs_dev = self._resolve_demucs_device()
+        model = get_model(self.model_name)
+        model.to(demucs_dev)
+        model.eval()
+        self._model = model
+        self._torch = torch
+        self._demucs_device = demucs_dev
+        self.last_load_sec = time.monotonic() - started
+        LOGGER.info(
+            "Loaded Demucs model %s in-process on %s in %.1fs",
+            self.model_name,
+            demucs_dev,
+            self.last_load_sec,
+        )
+        return True
 
     def separate_vocals(self, audio_path: Path, out_wav16k: Path, work_dir: Path) -> Path:
         demucs_dir = work_dir / "demucs"
@@ -609,6 +794,52 @@ class DemucsVocalSeparator:
             ],
             check=True,
         )
+        if self._ensure_loaded():
+            return self._separate_in_process(in_wav, out_wav16k, demucs_dir)
+        return self._separate_subprocess(in_wav, out_wav16k, demucs_dir)
+
+    def _separate_in_process(self, in_wav: Path, out_wav16k: Path, demucs_dir: Path) -> Path:
+        from demucs.apply import apply_model
+
+        torch = self._torch
+        model = self._model
+        demucs_dev = self._demucs_device or "cpu"
+
+        waveform_np, sr = sf.read(str(in_wav), dtype="float32", always_2d=True)
+        _ = sr
+        mix = torch.from_numpy(waveform_np.T).unsqueeze(0).to(demucs_dev)
+        try:
+            with torch.inference_mode():
+                sources = apply_model(
+                    model,
+                    mix,
+                    shifts=1,
+                    split=True,
+                    overlap=0.25,
+                    progress=False,
+                    device=demucs_dev,
+                )
+            vocals_idx = (
+                model.sources.index("vocals")
+                if hasattr(model, "sources") and "vocals" in model.sources
+                else -1
+            )
+            vocals_tensor = sources[0, vocals_idx].detach().cpu().numpy().T
+        finally:
+            del mix
+            clear_device_cache(demucs_dev, torch_module=torch)
+
+        vocals_44k = demucs_dir / "vocals_44k.wav"
+        sf.write(
+            str(vocals_44k),
+            vocals_tensor,
+            int(getattr(model, "samplerate", 44100)),
+            subtype="PCM_16",
+        )
+        wav16k, _ = normalize_to_wav16k(vocals_44k, out_wav16k)
+        return wav16k
+
+    def _separate_subprocess(self, in_wav: Path, out_wav16k: Path, demucs_dir: Path) -> Path:
         demucs_device = (
             "cuda" if self.device.startswith("cuda") else ("mps" if self.device == "mps" else "cpu")
         )
@@ -638,7 +869,12 @@ class DemucsVocalSeparator:
         return wav16k
 
     def unload(self) -> None:
-        return None
+        torch = self._torch
+        dev = self._demucs_device or self.device
+        self._model = None
+        self._demucs_device = None
+        gc.collect()
+        clear_device_cache(dev, torch_module=torch)
 
 
 def _chunked_ctc_log_probs(
@@ -716,6 +952,7 @@ def _finalize_line_spans(
                 low_confidence=conf < low_confidence_threshold,
                 old_time_ms=parsed.old_time_ms,
                 translation=parsed.translation,
+                line_id=parsed.line_id,
             )
         )
     return aligned
@@ -1099,6 +1336,17 @@ def create_lyrics_aligner(
     raise ValueError(f"Unsupported lyrics aligner {name!r}; choose from auto, w2v-zh, mms-fa")
 
 
+def _compute_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def run_lyrics_alignment_pipeline(
     audio_path: Path,
     lyrics_text: str,
@@ -1110,6 +1358,8 @@ def run_lyrics_alignment_pipeline(
     artists: list[str] | None = None,
     language: str | None = None,
     bilingual_interleaved: bool = False,
+    line_ids: list[str] | None = None,
+    lyrics_mode: str = "align",
     lead_ms: int = 0,
     work_dir: Path | None = None,
     keep_temp: bool = False,
@@ -1117,8 +1367,11 @@ def run_lyrics_alignment_pipeline(
     cancel_event: threading.Event | None = None,
     audio_source: str = "local",
     downloaded_bytes: int | None = None,
+    audio_sha256: str | None = None,
+    vocal_cache: VocalStemCache | None = None,
+    initial_stage_seconds: dict[str, float] | None = None,
 ) -> LyricsAlignmentResult:
-    """Run vocal separation + CTC forced alignment while preserving input lyric text."""
+    """Run vocal separation (with optional stem cache) + CTC forced alignment."""
     started = time.monotonic()
     auto_temp = work_dir is None
     run_dir = (
@@ -1131,6 +1384,9 @@ def run_lyrics_alignment_pipeline(
         DEFAULT_VOCAL_SEPARATOR, device=runtime.device
     )
     eff_aligner = aligner or create_lyrics_aligner(DEFAULT_LYRICS_ALIGNER, device=runtime.device)
+    stage_seconds: dict[str, float] = {
+        str(k): round(float(v), 3) for k, v in (initial_stage_seconds or {}).items()
+    }
 
     def _emit(stage: str, step: int, total: int) -> None:
         if progress_callback is not None:
@@ -1142,6 +1398,7 @@ def run_lyrics_alignment_pipeline(
             title=title,
             artists=artists,
             bilingual_interleaved=bilingual_interleaved,
+            line_ids=line_ids,
         )
         if not parsed.sung_lines:
             raise ValueError("Input lyrics contain no alignable sung lines")
@@ -1151,17 +1408,41 @@ def run_lyrics_alignment_pipeline(
 
         _emit("separating", 0, 2)
         sep_started = time.monotonic()
-        vocals_wav16k = eff_separator.separate_vocals(
-            audio_path,
-            run_dir / "vocals_16k.wav",
-            run_dir,
-        )
+        vocals_target = run_dir / "vocals_16k.wav"
+        vocal_cache_hit = False
+        cache_key: str | None = None
+        if vocal_cache is not None and eff_separator.separator_id != "none":
+            eff_sha = audio_sha256 or _compute_file_sha256(audio_path)
+            sep_model = str(getattr(eff_separator, "model_name", eff_separator.separator_id))
+            cache_key = vocal_cache.make_key(
+                eff_sha,
+                separator_id=eff_separator.separator_id,
+                model_name=sep_model,
+                sample_rate=16000,
+            )
+            cached_wav = vocal_cache.get(cache_key, vocals_target)
+            if cached_wav is not None:
+                vocals_wav16k = cached_wav
+                vocal_cache_hit = True
+                LOGGER.info("Reused cached vocal stem (%s) for %s", cache_key[:10], audio_path.name)
+
+        if not vocal_cache_hit:
+            vocals_wav16k = eff_separator.separate_vocals(
+                audio_path,
+                vocals_target,
+                run_dir,
+            )
+            if vocal_cache is not None and cache_key is not None:
+                vocal_cache.put(cache_key, vocals_wav16k)
+
         sep_sec = time.monotonic() - sep_started
+        stage_seconds["separating"] = round(sep_sec, 3)
         info = sf.info(str(vocals_wav16k))
         duration_sec = float(info.duration)
         LOGGER.info(
-            "Vocal separation (%s) finished in %.1fs (duration=%.1fs)",
+            "Vocal separation (%s, cache_hit=%s) finished in %.1fs (duration=%.1fs)",
             eff_separator.separator_id,
+            vocal_cache_hit,
             sep_sec,
             duration_sec,
         )
@@ -1177,6 +1458,7 @@ def run_lyrics_alignment_pipeline(
             language_hint=language,
         )
         align_sec = time.monotonic() - align_started
+        stage_seconds["aligning"] = round(align_sec, 3)
 
         duration_ms = int(round(duration_sec * 1000.0))
         aligned_lines = _enforce_monotonic_lines(
@@ -1184,7 +1466,11 @@ def run_lyrics_alignment_pipeline(
             duration_ms=duration_ms,
             lead_ms=lead_ms,
         )
-        calibration = compute_calibration_summary(aligned_lines) if parsed.had_timestamps else None
+        calibration = (
+            compute_calibration_summary(aligned_lines)
+            if (parsed.had_timestamps or lyrics_mode == "calibrate")
+            else None
+        )
         _emit("aligning", 2, 2)
 
         total_words = sum(len(line.words) for line in aligned_lines)
@@ -1205,6 +1491,8 @@ def run_lyrics_alignment_pipeline(
             peak_vram_mib=get_peak_vram_mib(runtime.device),
             audio_source=audio_source,
             downloaded_bytes=downloaded_bytes,
+            vocal_cache_hit=vocal_cache_hit,
+            stage_seconds=stage_seconds,
         )
         LOGGER.info(
             "Lyrics alignment finished in %.1fs (lines=%d, words=%d, low_conf=%d, model=%s)",

@@ -211,9 +211,11 @@ class ChunkMetric:
     generated_tokens: int
     max_new_tokens: int
     segment_count: int
+    retry_count: int = 0
+    anomaly_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "index": self.index,
             "duration_sec": round(float(self.duration_sec), 3),
             "wall_sec": round(float(self.wall_sec), 3),
@@ -222,6 +224,27 @@ class ChunkMetric:
             "max_new_tokens": self.max_new_tokens,
             "segment_count": self.segment_count,
         }
+        if self.retry_count > 0:
+            out["retry_count"] = int(self.retry_count)
+        if self.anomaly_reason is not None:
+            out["anomaly_reason"] = self.anomaly_reason
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ChunkMetric:
+        return cls(
+            index=int(data["index"]),
+            duration_sec=float(data["duration_sec"]),
+            wall_sec=float(data["wall_sec"]),
+            prompt_tokens=int(data["prompt_tokens"]),
+            generated_tokens=int(data["generated_tokens"]),
+            max_new_tokens=int(data["max_new_tokens"]),
+            segment_count=int(data["segment_count"]),
+            retry_count=int(data.get("retry_count") or 0),
+            anomaly_reason=(
+                str(data["anomaly_reason"]) if data.get("anomaly_reason") is not None else None
+            ),
+        )
 
 
 @dataclass(slots=True)
@@ -234,6 +257,7 @@ class EngineResult:
     total_chunks: int = 1
     chunk_metrics: list[ChunkMetric] = field(default_factory=list)
     chunk_plan: ChunkPlan | None = None
+    stage_seconds: dict[str, float] = field(default_factory=dict)
 
 
 class JobCancelledError(RuntimeError):
@@ -263,9 +287,10 @@ class PipelineMetrics:
     audio_source: str = "local"
     downloaded_bytes: int | None = None
     audio_sha256: str | None = None
+    stage_seconds: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "audio_duration_sec": round(float(self.audio_duration_sec), 3),
             "total_chunks": self.total_chunks,
             "elapsed_sec": round(float(self.elapsed_sec), 3),
@@ -282,6 +307,11 @@ class PipelineMetrics:
             "peak_vram_mib": self.peak_vram_mib,
             "chunk_metrics": [m.to_dict() for m in self.chunk_metrics],
         }
+        if self.stage_seconds:
+            out["stage_seconds"] = {
+                str(k): round(float(v), 3) for k, v in self.stage_seconds.items()
+            }
+        return out
 
 
 @dataclass(slots=True)
@@ -346,9 +376,11 @@ class ClaimedJob:
     language: str | None = None
     extra_options: dict[str, Any] = field(default_factory=dict)
     lyrics_text: str | None = None
+    lyrics_line_ids: list[str] = field(default_factory=list)
     lyrics_mode: str = "align"
     lyrics_bilingual_interleaved: bool = False
     lyrics_lead_ms: int = 0
+    track_id: str | None = None
     track_title: str | None = None
     track_artists: list[str] = field(default_factory=list)
 
@@ -360,11 +392,14 @@ class ClaimedJob:
         job_type = str(data.get("job_type") or "transcribe").strip().lower()
         if job_type not in {"transcribe", "voiceprint_only", "lyrics_align"}:
             raise ValueError(f"Unsupported job_type: {job_type!r}")
+        raw_track_id = data.get("track_id")
+        track_id = str(raw_track_id).strip() if raw_track_id and str(raw_track_id).strip() else None
         raw_episode_id = data.get("episode_id") or (
-            data.get("track_id") if job_type == "lyrics_align" else None
+            track_id if job_type == "lyrics_align" else None
         )
         if not raw_episode_id:
-            raise ValueError("Claimed job payload missing 'episode_id'")
+            missing = "'track_id'" if job_type == "lyrics_align" else "'episode_id'"
+            raise ValueError(f"Claimed job payload missing {missing}")
         chunk_target = data.get("chunk_target_sec")
         fetch_mode = str(data.get("audio_fetch_mode") or "source_first").strip().lower()
         if fetch_mode not in {"source_first", "nas_only"}:
@@ -386,6 +421,10 @@ class ClaimedJob:
         raw_lyrics = data.get("lyrics_text")
         lyrics_text = (
             str(raw_lyrics) if isinstance(raw_lyrics, str) and raw_lyrics.strip() else None
+        )
+        raw_line_ids = data.get("lyrics_line_ids") or []
+        lyrics_line_ids = (
+            [str(lid).strip() for lid in raw_line_ids] if isinstance(raw_line_ids, list) else []
         )
         lyrics_mode = str(data.get("lyrics_mode") or "align").strip().lower()
         if lyrics_mode not in {"align", "calibrate"}:
@@ -416,9 +455,11 @@ class ClaimedJob:
             language=language,
             extra_options=extra_options,
             lyrics_text=lyrics_text,
+            lyrics_line_ids=lyrics_line_ids,
             lyrics_mode=lyrics_mode,
             lyrics_bilingual_interleaved=bool(data.get("lyrics_bilingual_interleaved", False)),
             lyrics_lead_ms=max(0, int(data.get("lyrics_lead_ms") or 0)),
+            track_id=track_id,
             track_title=str(data["track_title"]).strip() if data.get("track_title") else None,
             track_artists=track_artists,
         )
