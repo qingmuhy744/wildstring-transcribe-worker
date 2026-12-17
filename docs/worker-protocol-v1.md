@@ -308,7 +308,7 @@ Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`
 
 ### 3.6 `lyrics_align` Job Type
 
-Workers started with `--job-types ...,lyrics_align` advertise `"lyrics_align"` in `capabilities.job_types` (plus `capabilities.lyrics_align = true`, `lyrics_aligner`, `lyrics_separator`, and `after_chunk: true` when paired with `transcribe`).
+Full installations enable lyrics alignment by default. In `auto` mode, the CLI checks optional modules before advertising the capability. Explicit job lists override the default. The server still requires a library grant. Workers with alignment enabled advertise `"lyrics_align"` in `capabilities.job_types` (plus `capabilities.lyrics_align = true`, `lyrics_aligner`, `lyrics_separator`, and `after_chunk: true` when paired with `transcribe`).
 
 Claim payload fields for `job_type = "lyrics_align"`:
 - `track_id` (required; fallback `episode_id`): target track identifier.
