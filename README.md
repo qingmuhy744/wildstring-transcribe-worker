@@ -137,7 +137,7 @@ make worker STATUS_HOST=0.0.0.0 STATUS_PORT=8765
 uv run --extra all wildstring-transcribe worker --status-host 0.0.0.0 --status-port 8765
 ```
 
-All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_TUNING_MODE`, `WILDSTRING_VRAM_LIMIT_MIB`, `WILDSTRING_WAIT_LIMIT_SEC`, `WILDSTRING_WORKER_PREFETCH`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
+All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_TUNING_MODE`, `WILDSTRING_TUNING_PREFERENCE`, `WILDSTRING_VRAM_LIMIT_MIB`, `WILDSTRING_WAIT_LIMIT_SEC`, `WILDSTRING_WORKER_PREFETCH` / `--prefetch` / `--no-prefetch`, `WILDSTRING_DISABLE_VOCAL_CACHE`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
 See [docs/worker-protocol-v2.md](docs/worker-protocol-v2.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
 
