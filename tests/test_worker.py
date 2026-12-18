@@ -991,7 +991,10 @@ def test_after_chunk_capability_and_priority_lyrics_preemption() -> None:
     assert "aligning" in completed["job-song-1"]["metrics"]["stage_seconds"]
 
 
-def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
+@pytest.mark.parametrize(
+    "asr_types", [("transcribe",), ("audiobook",), ("transcribe", "audiobook")]
+)
+def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, ...]) -> None:
     from wildstring_transcribe.lyrics_align import AlignedLyricLine, NoneVocalSeparator
 
     pod_wav = _wav_bytes(3.0)
@@ -1005,20 +1008,25 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
     pod1_claimed = False
     song_served = False
 
+    def target(index: int) -> dict:
+        if asr_types[0 if index == 0 else -1] == "audiobook":
+            return {"book_id": "test-book", "chapter_index": index, "extract_voiceprints": False}
+        return {"episode_id": f"ep-{index + 1}"}
+
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal prefetch_claimed, pod1_claimed, song_served
         path = request.url.path
         if path.endswith("/claim"):
             caps = json.loads(request.read().decode("utf-8"))["capabilities"]
             if caps.get("prefetch_only") is True:
-                assert caps["job_types"] == ["transcribe"]
+                assert caps["job_types"] == list(asr_types)
                 if not prefetch_claimed:
                     prefetch_claimed = True
                     return httpx.Response(
                         200,
                         json={
                             "job_id": "job-pod-prefetched",
-                            "episode_id": "ep-2",
+                            **target(1),
                             "job_type": "transcribe",
                             "audio_fetch_mode": "nas_only",
                             "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-prefetched/audio",
@@ -1054,7 +1062,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
                     200,
                     json={
                         "job_id": "job-pod-1",
-                        "episode_id": "ep-1",
+                        **target(0),
                         "job_type": "transcribe",
                         "audio_fetch_mode": "nas_only",
                         "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-1/audio",
@@ -1125,7 +1133,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked() -> None:
         worker_name="pc-pref",
         once=False,
         poll_interval_sec=0.05,
-        job_types=("transcribe", "lyrics_align"),
+        job_types=(*asr_types, "lyrics_align"),
         enable_after_chunk=False,
         enable_prefetch=True,
     )

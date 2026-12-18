@@ -532,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="prefetch",
         action="store_true",
         default=_env_bool("WILDSTRING_WORKER_PREFETCH", False),
-        help="Enable bounded 1-slot background prefetching for podcast jobs.",
+        help="Enable bounded 1-slot background prefetching for podcast and audiobook jobs.",
     )
     worker_p.add_argument(
         "--no-prefetch",
