@@ -39,10 +39,15 @@ def test_cli_check(capsys) -> None:
 def test_cli_parse_job_types() -> None:
     assert cli._parse_job_types("auto", no_voiceprint=False) == (
         "transcribe",
+        "audiobook",
         "voiceprint_only",
         "lyrics_align",
     )
-    assert cli._parse_job_types("auto", no_voiceprint=True) == ("transcribe", "lyrics_align")
+    assert cli._parse_job_types("auto", no_voiceprint=True) == (
+        "transcribe",
+        "audiobook",
+        "lyrics_align",
+    )
     assert cli._parse_job_types("voiceprint_only", no_voiceprint=False) == ("voiceprint_only",)
     with pytest.raises(SystemExit):
         cli._parse_job_types("voiceprint_only", no_voiceprint=True)
@@ -288,9 +293,9 @@ def test_default_worker_only_claims_lyrics_with_dependencies(monkeypatch, instal
 
     def check(config, *args, **kwargs):
         assert config.job_types == (
-            ("transcribe", "voiceprint_only", "lyrics_align")
+            ("transcribe", "audiobook", "voiceprint_only", "lyrics_align")
             if installed
-            else ("transcribe", "voiceprint_only")
+            else ("transcribe", "audiobook", "voiceprint_only")
         )
         assert (kwargs["lyrics_aligner"] is not None) == installed
         return 0
@@ -419,3 +424,41 @@ def test_cli_tuning_options_and_source_precedence(monkeypatch, tmp_path: Path) -
     assert args.vram_limit_mib == 6144
     assert args.wait_limit_sec == 60.0
     assert args.chunk_sec == 300.0
+
+
+@pytest.mark.parametrize(
+    "selection", ["audiobook", "transcribe,voiceprint_only", "audiobook,transcribe"]
+)
+def test_worker_selects_audio_workloads(monkeypatch, selection):
+    monkeypatch.delenv("WILDSTRING_NO_VOICEPRINT", raising=False)
+
+    def create(args, runtime, *, need_engine):
+        assert need_engine
+        assert args.no_voiceprint == (selection == "audiobook")
+        return None, None
+
+    def run(config, *args, **kwargs):
+        assert config.job_types == tuple(selection.split(","))
+        assert kwargs["lyrics_aligner"] is None
+        return 0
+
+    monkeypatch.setattr(cli, "_build_backends", create)
+    monkeypatch.setattr(cli, "run_worker_loop", run)
+    assert (
+        cli.main(
+            [
+                "--no-env-file",
+                "worker",
+                "--once",
+                "--server",
+                "http://localhost:9911",
+                "--token",
+                "synthetic-test",
+                "--job-types",
+                selection,
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
