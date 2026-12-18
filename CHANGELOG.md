@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Include authorized audiobook chapters in single-slot prefetch on audiobook-only and mixed workers. Requires a server that accepts chapter prefetch.
+## [0.1.2] - 2026-12-19
+
+- Include authorized audiobook chapters in single-slot prefetch on audiobook-only and mixed workers. Use with WildString v0.9.1-rc.1. Batch podcasts share the slot. Lyrics alignment and voiceprint jobs retain their scheduling policies.
 
 ## [0.1.1] - 2026-12-18
 
