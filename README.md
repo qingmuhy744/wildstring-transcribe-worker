@@ -154,6 +154,10 @@ uv run --extra all --extra lyrics-align wildstring-transcribe worker --status-ho
 
 All worker options can also be passed via CLI flags or `WILDSTRING_*` environment variables (`WILDSTRING_SERVER_URL`, `WILDSTRING_WORKER_TOKEN`, `WILDSTRING_WORKER_NAME`, `WILDSTRING_POLL_INTERVAL`, `WILDSTRING_IDLE_UNLOAD_SEC`, `WILDSTRING_LEASE_HEARTBEAT_SEC`, `WILDSTRING_STATUS_HOST`, `WILDSTRING_STATUS_PORT`, `WILDSTRING_VOICEPRINT_BACKEND`, `WILDSTRING_VOICEPRINT_THREADS`, `WILDSTRING_TUNING_MODE`, `WILDSTRING_TUNING_PREFERENCE`, `WILDSTRING_VRAM_LIMIT_MIB`, `WILDSTRING_WAIT_LIMIT_SEC`, `WILDSTRING_WORKER_PREFETCH` / `--prefetch` / `--no-prefetch`, `WILDSTRING_DISABLE_VOCAL_CACHE`, `WILDSTRING_LOG_LEVEL`, etc.). Pass `--log-level DEBUG` to inspect per-request `httpx` traffic.
 
+### Audiobook chapters
+
+Workers with transcription enabled accept authorized audiobook chapters through the same V1 job endpoint. Grant book libraries separately in WildString. The server supplies chapter audio only. No ebook or speaker embeddings are required. Hardware memory and tuning identity use driver samples only. PyTorch reports process counters separately.
+
 ### Local Tuning & Protocol v1 Notes
 
 ```bash

@@ -1662,6 +1662,7 @@ def run_worker_loop(
 
     capabilities: dict[str, Any] = {
         "job_types": effective_job_types,
+        "audiobook_chapters": "transcribe" in effective_job_types,
         "engines": [engine.engine_id] if engine is not None else [],
         "engine": engine.engine_id if engine is not None else None,
         "backend": engine.engine_id if engine is not None else None,
