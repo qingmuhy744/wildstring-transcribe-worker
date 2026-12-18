@@ -327,6 +327,12 @@ Complete payload sets `job_type = "lyrics_align"` and includes `lyrics_result`:
 - `calibration`: when input had timestamps, reports `median_offset_ms`, `offset_iqr_ms`, `within_150ms_ratio`, `is_uniform_offset`, and `recommended_strategy` (`"global_offset"` vs `"realign"`).
 - `metrics`: vocal separation & forced-alignment latency, `vocal_cache_hit`, `stage_seconds` (`download`, `separating`, `aligning`), and VRAM telemetry.
 
+### 3.7 有声书章节
+
+节点启用 `transcribe` 时声明 `capabilities.audiobook_chapters=true`。服务端需独立授予书库访问权限。章节任务仍为 `transcribe`，以 `book_id` 与从零开始的 `chapter_index` 指定目标，省略 `episode_id`。限 `nas_only`，只从任务音频入口下载本章，`extract_voiceprints=false`。时间码以章首为零，结果按原任务 ID 提交。节点无需接触电子书正文。
+
+整卡型号、显存总量、占用等仅来自驱动的 nvidia-smi 采样。采样过期则省略对应值，禁止使用 CUDA 可见容量填补。PyTorch 仅上报进程分配、预留及峰值。
+
 ## 4. WildString Local `segments.json` Compatibility
 
 For offline playback (`wildstring-transcribe local`), `<out_dir>/segments.json` strictly conforms to the schema read by WildString Web (`podcast-transcript.tsx`) and Android (`PodcastTranscript.kt`):

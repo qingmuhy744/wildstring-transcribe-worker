@@ -220,15 +220,14 @@ def _read_gpu_snapshot(device: str, *, allow_blocking: bool = False) -> dict[str
     if smi is not None:
         snapshot.update(smi)
 
-    # Read PyTorch CUDA counters ONLY if torch is already imported AND its CUDA context is live.
+    # Only the driver identifies the card. CUDA-visible memory excludes reserved VRAM
+    # and must never change the tuning fingerprint when driver sampling is unavailable.
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None and hasattr(torch_mod, "cuda"):
         try:
             is_init_fn = getattr(torch_mod.cuda, "is_initialized", None)
             cuda_live = bool(is_init_fn()) if callable(is_init_fn) else False
             if cuda_live and torch_mod.cuda.is_available():
-                props = torch_mod.cuda.get_device_properties(dev_idx)
-                snapshot.setdefault("name", str(props.name))
                 snapshot["allocated_mib"] = int(
                     round(torch_mod.cuda.memory_allocated(dev_idx) / (1024 * 1024))
                 )
@@ -238,7 +237,6 @@ def _read_gpu_snapshot(device: str, *, allow_blocking: bool = False) -> dict[str
                 snapshot["peak_mib"] = int(
                     round(torch_mod.cuda.max_memory_allocated(dev_idx) / (1024 * 1024))
                 )
-                snapshot.setdefault("total_mib", int(round(props.total_memory / (1024 * 1024))))
         except Exception:
             # Best-effort telemetry only; never break status rendering.
             LOGGER.debug("PyTorch CUDA memory telemetry unavailable", exc_info=True)

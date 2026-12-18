@@ -397,6 +397,23 @@ class ClaimedJob:
         raw_episode_id = data.get("episode_id") or (
             track_id if job_type == "lyrics_align" else None
         )
+        if data.get("book_id") is not None:
+            chapter = data.get("chapter_index")
+            if (
+                job_type != "transcribe"
+                or raw_episode_id
+                or track_id
+                or not data["book_id"]
+                or type(chapter) is not int
+                or chapter < 0
+                or data.get("audio_fetch_mode") != "nas_only"
+                or not data.get("nas_audio_url")
+                or data.get("source_audio_url")
+                or data.get("extract_voiceprints") is not False
+            ):
+                raise ValueError("Invalid audiobook chapter target")
+            # Use the existing ASR pipeline's local display label. Results are bound to job_id.
+            raw_episode_id = f"book:{data['book_id']}:{chapter}"
         if not raw_episode_id:
             missing = "'track_id'" if job_type == "lyrics_align" else "'episode_id'"
             raise ValueError(f"Claimed job payload missing {missing}")
