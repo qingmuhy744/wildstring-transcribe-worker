@@ -7,14 +7,14 @@ Cross-platform, stateless podcast transcription and speaker voiceprint worker fo
 - **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v1](docs/worker-protocol-v1.md) submission contract.
 - **Cross-Platform Pure Python + Lightweight NAS Container**: No `.sh` scripts; supports Linux/Windows CUDA (`bfloat16`, 540s chunks), macOS Apple Silicon MPS (`float16`, 270s chunks), remote `vllm` servers, and a standalone lightweight CPU Docker image (`Dockerfile`) for `voiceprint_only` jobs on NAS (~260 MB RAM, zero PyTorch).
 
-## Release v0.1.1
+## Release v0.1.2
 
-Use [Worker v0.1.1](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.1) with WildString v0.9.1-alpha.9 for audiobook transcription. The server and worker speak [Worker Protocol v1](docs/worker-protocol-v1.md). Stop older nodes before an upgrade and restart them once the server is ready.
+Use [Worker v0.1.2](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.2) with WildString v0.9.1-rc.1 for audiobook prefetch. The server and worker speak [Worker Protocol v1](docs/worker-protocol-v1.md). Stop older nodes before an upgrade and restart them once the server is ready.
 
 For a wheel installation, download the wheel and verify its SHA-256 against the release checksums. In a Python 3.11–3.13 virtual environment, install only the extras needed by this node. For local MOSS, ONNX voiceprints and lyrics alignment together, run:
 
 ```bash
-python -m pip install './wildstring_transcribe_worker-0.1.1-py3-none-any.whl[all,lyrics-align]'
+python -m pip install './wildstring_transcribe_worker-0.1.2-py3-none-any.whl[all,lyrics-align]'
 wildstring-transcribe check
 ```
 
