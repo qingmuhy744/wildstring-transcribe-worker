@@ -44,7 +44,7 @@ Request:
   "worker_name": "company-pc",
   "protocol_version": 1,
   "capabilities": {
-    "job_types": ["transcribe", "voiceprint_only", "lyrics_align"],
+    "job_types": ["transcribe", "audiobook", "voiceprint_only", "lyrics_align"],
     "engines": ["moss-hf"],
     "engine": "moss-hf",
     "backend": "moss-hf",
@@ -329,7 +329,7 @@ Complete payload sets `job_type = "lyrics_align"` and includes `lyrics_result`:
 
 ### 3.7 有声书章节
 
-节点启用 `transcribe` 时声明 `capabilities.audiobook_chapters=true`。服务端需独立授予书库访问权限。章节任务仍为 `transcribe`，以 `book_id` 与从零开始的 `chapter_index` 指定目标，省略 `episode_id`。限 `nas_only`，只从任务音频入口下载本章，`extract_voiceprints=false`。时间码以章首为零，结果按原任务 ID 提交。节点无需接触电子书正文。
+节点在 `capabilities.job_types` 中独立声明 `audiobook`（有声书章节）和 `transcribe`（播客单集），可任意组合。声纹补提取和歌词校准各有独立类型。内容模式由服务端下发，评书按单人演播展示，不改变领取范围。服务端需独立授予书库访问权限。章节任务仍为 `transcribe`，以 `book_id` 与从零开始的 `chapter_index` 指定目标，省略 `episode_id`。限 `nas_only`，只从任务音频入口下载本章，`extract_voiceprints=false`。时间码以章首为零，结果按原任务 ID 提交。节点无需接触电子书正文。
 
 整卡型号、显存总量、占用等仅来自驱动的 nvidia-smi 采样。采样过期则省略对应值，禁止使用 CUDA 可见容量填补。PyTorch 仅上报进程分配、预留及峰值。
 

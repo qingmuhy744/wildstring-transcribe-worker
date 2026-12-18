@@ -126,7 +126,7 @@ chmod 600 .env
 
 The CLI automatically loads `./.env` (fallback `~/.config/wildstring-transcribe/worker.env`) with precedence **CLI flags > shell env vars > `.env` > defaults** (override with `--env-file <path>` or disable with `--no-env-file`).
 
-By default, `make worker` and `make worker-once` enable transcription, voiceprints, and lyrics alignment. The CLI defaults to `--job-types auto` and skips lyrics when optional modules are missing. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
+By default, `make worker` and `make worker-once` enable podcast and audiobook transcription, voiceprints, and lyrics alignment. The CLI defaults to `--job-types auto` and skips lyrics when optional modules are missing. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
 
 Run once to drain a single queued job and exit:
 
@@ -156,7 +156,19 @@ All worker options can also be passed via CLI flags or `WILDSTRING_*` environmen
 
 ### Audiobook chapters
 
-Workers with transcription enabled accept authorized audiobook chapters through the same V1 job endpoint. Grant book libraries separately in WildString. The server supplies chapter audio only. No ebook or speaker embeddings are required. Hardware memory and tuning identity use driver samples only. PyTorch reports process counters separately.
+Workers advertising `audiobook` accept authorized audiobook chapters through the same V1 job endpoint. Grant book libraries separately in WildString. The server supplies chapter audio only. No ebook or speaker embeddings are required. Hardware memory and tuning identity use driver samples only. PyTorch reports process counters separately.
+
+Set `WILDSTRING_WORKER_JOB_TYPES` or pass `--job-types` on each machine. Choose the workload independently of the narration mode. A change takes effect on restart.
+
+| Workload | Job types |
+| --- | --- |
+| Audiobook chapters, including storytelling | `audiobook` |
+| Podcast episodes and speaker backfill | `transcribe,voiceprint_only` |
+| Lyrics alignment | `lyrics_align` |
+| All installed capabilities | `auto` |
+| Books and podcasts, including speaker backfill | `audiobook,transcribe,voiceprint_only` |
+
+Book and music grants in WildString still apply. Use WildString v0.9.1-alpha.9 or later before enabling `audiobook`. The `transcribe` capability alone only receives podcast episodes.
 
 ### Local Tuning & Protocol v1 Notes
 

@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.1] - 2026-12-18
 
-- Workers with transcription enabled can process individual audiobook chapters from WildString v0.9.1-alpha.9. Grant book libraries separately. The server sends only the chapter audio. Voiceprints are disabled for this task.
+- Workers can independently opt in to `audiobook` to process individual audiobook chapters from WildString v0.9.1-alpha.9. Grant book libraries separately. The server sends only the chapter audio. Voiceprints are disabled for this task.
 - GPU identity and total memory now use driver readings consistently. PyTorch reports process memory separately.
 - Full worker installations now accept lyrics alignment by default alongside transcription and voiceprints. Explicit job lists and library permissions remain in effect.
 

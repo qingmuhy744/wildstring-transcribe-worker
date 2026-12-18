@@ -280,11 +280,11 @@ def _parse_formats(raw: str) -> list[str]:
 def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]:
     if not raw or raw.strip().lower() == "auto":
         return (
-            ("transcribe", "lyrics_align")
+            ("transcribe", "audiobook", "lyrics_align")
             if no_voiceprint
-            else ("transcribe", "voiceprint_only", "lyrics_align")
+            else ("transcribe", "audiobook", "voiceprint_only", "lyrics_align")
         )
-    valid = {"transcribe", "voiceprint_only", "lyrics_align"}
+    valid = {"transcribe", "audiobook", "voiceprint_only", "lyrics_align"}
     chosen: list[str] = []
     for part in raw.split(","):
         jt = part.strip().lower()
@@ -292,7 +292,7 @@ def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]
             continue
         if jt not in valid:
             raise SystemExit(
-                f"Unsupported job type {jt!r}; choose from transcribe, voiceprint_only, lyrics_align"
+                f"Unsupported job type {jt!r}; choose from transcribe, audiobook, voiceprint_only, lyrics_align"
             )
         if jt not in chosen:
             chosen.append(jt)
@@ -473,7 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument(
         "--job-types",
         default=_env_str("WILDSTRING_WORKER_JOB_TYPES", "auto"),
-        help="Default auto enables transcribe, voiceprint_only and lyrics_align when installed. Pass a comma-separated list to restrict jobs.",
+        help="Default auto enables transcribe, audiobook, voiceprint_only and lyrics_align when installed. Pass a comma-separated list to restrict jobs.",
     )
     worker_p.add_argument(
         "--poll-interval",
@@ -966,7 +966,9 @@ def _cmd_worker(
                 ", ".join(missing),
             )
             job_types = tuple(job for job in job_types if job != "lyrics_align")
-    need_engine = "transcribe" in job_types
+    need_engine = "transcribe" in job_types or "audiobook" in job_types
+    if "transcribe" not in job_types and "voiceprint_only" not in job_types:
+        args.no_voiceprint = True
     need_lyrics = "lyrics_align" in job_types
     runtime = resolve_runtime(
         device=args.device,

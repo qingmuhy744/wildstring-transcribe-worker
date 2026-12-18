@@ -140,7 +140,7 @@ class WorkerConfig:
     overlap_sec: float = 15.0
     chunk_target_sec: float | None = None
     max_audio_bytes: int = MAX_AUDIO_BYTES
-    job_types: tuple[str, ...] = ("transcribe", "voiceprint_only", "lyrics_align")
+    job_types: tuple[str, ...] = ("transcribe", "audiobook", "voiceprint_only", "lyrics_align")
     status_host: str = "127.0.0.1"
     status_port: int = 0
     enable_after_chunk: bool = True
@@ -1525,7 +1525,11 @@ def run_worker_loop(
 
     effective_job_types: list[str] = []
     for jt in config.job_types:
-        if jt == "transcribe" and engine is not None and jt not in effective_job_types:
+        if (
+            jt in {"transcribe", "audiobook"}
+            and engine is not None
+            and jt not in effective_job_types
+        ):
             effective_job_types.append(jt)
         elif (
             jt == "voiceprint_only"
@@ -1662,7 +1666,6 @@ def run_worker_loop(
 
     capabilities: dict[str, Any] = {
         "job_types": effective_job_types,
-        "audiobook_chapters": "transcribe" in effective_job_types,
         "engines": [engine.engine_id] if engine is not None else [],
         "engine": engine.engine_id if engine is not None else None,
         "backend": engine.engine_id if engine is not None else None,
