@@ -369,7 +369,7 @@ def resolve_tuning(
                 )
         if prefetch and not prefetch_capable:
             warnings.append(
-                "prefetch requested but disabled because worker is --once or lacks transcribe"
+                "prefetch requested but disabled because worker is --once or lacks a transcription capability"
             )
             prefetch = False
         eff_source = _highest_source(sources, used_measured=False)
@@ -486,7 +486,7 @@ def resolve_tuning(
             chunk_sec = min(chunk_sec, max(_MIN_WAIT_CHUNK_SEC, cap))
             used_measured = True
 
-    # Never report prefetch=True when the worker cannot actually prefetch (--once or no transcribe).
+    # Never report prefetch=True when the worker cannot actually prefetch (--once or no ASR capability).
     if not prefetch_capable:
         prefetch = False
 

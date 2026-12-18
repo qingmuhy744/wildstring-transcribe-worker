@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Include authorized audiobook chapters in single-slot prefetch on audiobook-only and mixed workers. Requires a server that accepts chapter prefetch.
+
 ## [0.1.1] - 2026-12-18
 
 - Workers can independently opt in to `audiobook` to process individual audiobook chapters from WildString v0.9.1-alpha.9. Grant book libraries separately. The server sends only the chapter audio. Voiceprints are disabled for this task.

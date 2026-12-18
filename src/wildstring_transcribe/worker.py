@@ -59,6 +59,7 @@ from wildstring_transcribe.voiceprint import VoiceprintBackend
 
 LOGGER = logging.getLogger(__name__)
 
+ASR_JOB_TYPES = {"transcribe", "audiobook"}
 MAX_AUDIO_BYTES = 1024 * 1024 * 1024
 SUPPORTED_AUDIO_CODECS = ("opus", "ogg", "mp3", "m4a", "aac", "flac", "wav")
 _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -858,7 +859,7 @@ class _LeaseHeartbeat:
 
 @dataclass(slots=True)
 class _PrefetchedJob:
-    """Single bounded prefetched background podcast job with live lease heartbeat."""
+    """Single bounded prefetched background transcription job with live lease heartbeat."""
 
     job: ClaimedJob
     temp_dir: Path
@@ -876,7 +877,7 @@ class _PrefetchedJob:
 
 
 class _BoundedPrefetcher:
-    """1-slot background prefetcher for podcast jobs (claims via prefetch_only=True)."""
+    """1-slot background prefetcher for podcast and audiobook jobs (claims via prefetch_only=True)."""
 
     def __init__(
         self,
@@ -889,12 +890,8 @@ class _BoundedPrefetcher:
         self._config = config
         self._client = client
         self._telemetry_provider = telemetry_provider
-        self._prefetch_caps = {
-            **capabilities,
-            "prefetch_only": True,
-            "job_types": ["transcribe"],
-        }
         self._lock = threading.Lock()
+        self.update_capabilities(capabilities)
         self._enabled = True
         self._ready: _PrefetchedJob | None = None
         self._thread: threading.Thread | None = None
@@ -911,7 +908,7 @@ class _BoundedPrefetcher:
             self._prefetch_caps = {
                 **capabilities,
                 "prefetch_only": True,
-                "job_types": ["transcribe"],
+                "job_types": [kind for kind in capabilities["job_types"] if kind in ASR_JOB_TYPES],
             }
 
     def trigger(self) -> None:
@@ -996,7 +993,7 @@ class _BoundedPrefetcher:
                 else:
                     self._ready = prefetched
                     LOGGER.info(
-                        "Prefetched podcast job %s (%.1fs audio ready in %.1fs)",
+                        "Prefetched transcription job %s (%.1fs audio ready in %.1fs)",
                         job.job_id,
                         dur_sec,
                         dl_sec + prep_sec,
@@ -1525,11 +1522,7 @@ def run_worker_loop(
 
     effective_job_types: list[str] = []
     for jt in config.job_types:
-        if (
-            jt in {"transcribe", "audiobook"}
-            and engine is not None
-            and jt not in effective_job_types
-        ):
+        if jt in ASR_JOB_TYPES and engine is not None and jt not in effective_job_types:
             effective_job_types.append(jt)
         elif (
             jt == "voiceprint_only"
@@ -1605,7 +1598,7 @@ def run_worker_loop(
         )
         else None
     )
-    prefetch_capable = bool(not config.once and "transcribe" in effective_job_types)
+    prefetch_capable = not config.once and not ASR_JOB_TYPES.isdisjoint(effective_job_types)
     effective_vocal_cache_enabled = vocal_cache is not None
     in_memory_profile: dict[str, Any] = {"by_job_type": {}}
 

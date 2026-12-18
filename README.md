@@ -189,7 +189,7 @@ WILDSTRING_TUNING_MODE=bounded WILDSTRING_WAIT_LIMIT_SEC=60 uv run wildstring-tr
 WILDSTRING_TUNING_MODE=fixed WILDSTRING_CHUNK_SEC=240 uv run wildstring-transcribe worker --no-prefetch
 ```
 
-- **Single-slot prefetch & idle unload defaults**: Background prefetch is bounded to 1 slot, never runs under `--once` or on nodes without `transcribe` (reported as `prefetch: false` in telemetry), and pausing it at a safe boundary never drops an already-claimed lease. Default `idle_unload_sec` stays `120s` (tightened to `<= 60s` only under tight VRAM or OOM degradation; never auto-extended).
+- **Single-slot prefetch & idle unload defaults**: Background prefetch is bounded to 1 slot shared by batch podcast episodes and queued audiobook chapters. It never runs under `--once` or on nodes with neither `transcribe` nor `audiobook` (reported as `prefetch: false` in telemetry), and pausing it at a safe boundary never drops an already-claimed lease. Default `idle_unload_sec` stays `120s` (tightened to `<= 60s` only under tight VRAM or OOM degradation; never auto-extended).
 - **Vocal stem cache**: Enabled by default (`--no-vocal-cache` / `WILDSTRING_DISABLE_VOCAL_CACHE=1` disables) and active **only** when `lyrics_align` is configured on the worker; reuses separated vocals across lyrics edits on the same audio, and reports `vocal_cache_enabled: false` when disabled or when `lyrics_align` is not enabled.
 - **Worker Protocol v1 compatibility**: All worker requests require `X-WildString-Worker-Protocol: 1`. The claim and complete request bodies also include `"protocol_version": 1` (HTTP `426 Upgrade Required` stops the worker immediately with exit code `3`). Always upgrade the WildString server and worker nodes together.
 
