@@ -7,14 +7,14 @@
   "scripts": {
     "worker": {
       "type": "service",
-      "command": "exec uv run --frozen --extra all wildstring-transcribe worker --status-host \"${WILDSTRING_STATUS_HOST:-0.0.0.0}\" --status-port \"${PASEO_PORT:-${WILDSTRING_STATUS_PORT:-8765}}\""
+      "command": "exec uv run --frozen --extra all --extra lyrics-align wildstring-transcribe worker --status-host \"${WILDSTRING_STATUS_HOST:-0.0.0.0}\" --status-port \"${PASEO_PORT:-${WILDSTRING_STATUS_PORT:-8765}}\""
     },
     "worker-voiceprint": {
       "type": "service",
       "command": "exec uv run --frozen --extra voiceprint-onnx wildstring-transcribe worker --job-types voiceprint_only --status-host \"${WILDSTRING_STATUS_HOST:-0.0.0.0}\" --status-port \"${PASEO_PORT:-${WILDSTRING_STATUS_PORT:-8766}}\""
     },
     "worker-once": {
-      "command": "uv run --frozen --extra all wildstring-transcribe worker --once"
+      "command": "uv run --frozen --extra all --extra lyrics-align wildstring-transcribe worker --once"
     },
     "sync-gpu": {
       "command": "UV_CACHE_DIR=\"${HOME}/.cache/uv\" uv sync --frozen --extra all"

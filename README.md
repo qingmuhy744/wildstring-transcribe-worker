@@ -126,18 +126,18 @@ chmod 600 .env
 
 The CLI automatically loads `./.env` (fallback `~/.config/wildstring-transcribe/worker.env`) with precedence **CLI flags > shell env vars > `.env` > defaults** (override with `--env-file <path>` or disable with `--no-env-file`).
 
-By default, `make worker` and `make worker-once` enable podcast and audiobook transcription, voiceprints, and lyrics alignment. The CLI defaults to `--job-types auto` and skips lyrics when optional modules are missing. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
+By default, `make worker`, `make worker-once` and the corresponding Paseo scripts (`worker`, `worker-once`) enable podcast and audiobook transcription, voiceprints, and lyrics alignment. The CLI defaults to `--job-types auto` and skips lyrics when optional modules are missing. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
 
 Run once to drain a single queued job and exit:
 
 ```bash
-uv run wildstring-transcribe worker --once
+uv run --frozen --extra all --extra lyrics-align wildstring-transcribe worker --once
 ```
 
 Run as a background daemon:
 
 ```bash
-uv run wildstring-transcribe worker
+uv run --frozen --extra all --extra lyrics-align wildstring-transcribe worker
 ```
 
 Enable the optional zero-dependency read-only status web UI (`/` dashboard, `/api/status` JSON, `/healthz` probe):
@@ -176,14 +176,14 @@ Book and music grants in WildString still apply. Use WildString v0.9.1-alpha.9 o
 # Default auto: conservative baseline (540/270/180s, no prefetch) on unmeasured hardware;
 # auto-enables batch (360s + 1-slot prefetch) on verified RTX 5060 Laptop (moss-hf bf16)
 # or after >=2 / >=180s local transcribe samples when VRAM is healthy.
-WILDSTRING_TUNING_PREFERENCE=auto uv run wildstring-transcribe worker
+WILDSTRING_TUNING_PREFERENCE=auto uv run --frozen --extra all --extra lyrics-align wildstring-transcribe worker
 
 # Explicit throughput vs low-latency song-wait preferences (capped by device baseline & budgets)
 WILDSTRING_TUNING_PREFERENCE=batch uv run wildstring-transcribe worker        # targets 360s + 1-slot prefetch
 WILDSTRING_TUNING_PREFERENCE=interactive uv run wildstring-transcribe worker  # targets 180s + 1-slot prefetch
 
 # Bounded wait target (bounds chunk downward only; e.g. 60s picks 180s interactive on 6-7x RTX 5060)
-WILDSTRING_TUNING_MODE=bounded WILDSTRING_WAIT_LIMIT_SEC=60 uv run wildstring-transcribe worker
+WILDSTRING_TUNING_MODE=bounded WILDSTRING_WAIT_LIMIT_SEC=60 uv run --frozen --extra all --extra lyrics-align wildstring-transcribe worker
 
 # Fixed mode or explicit locks (CLI > env > .env always take precedence over auto)
 WILDSTRING_TUNING_MODE=fixed WILDSTRING_CHUNK_SEC=240 uv run wildstring-transcribe worker --no-prefetch
