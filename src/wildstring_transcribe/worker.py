@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import logging
+import math
 import mimetypes
 import shutil
 import signal
@@ -378,6 +379,7 @@ class WildStringWorkerClient:
         capabilities: dict[str, Any],
         *,
         telemetry: dict[str, Any] | None = None,
+        wait_sec: int = 0,
     ) -> ClaimedJob | None:
         body: dict[str, Any] = {
             "worker_name": self.worker_name,
@@ -386,11 +388,14 @@ class WildStringWorkerClient:
         }
         if telemetry is not None:
             body["telemetry"] = telemetry
+        bounded_wait = min(25, max(0, int(wait_sec)))
+        if bounded_wait > 0:
+            body["wait_sec"] = bounded_wait
         resp = self._nas_client.post(
             self._api_url("/api/v1/podcasts/transcription-jobs/claim"),
             json=body,
             headers=self._auth_headers(),
-            timeout=self.timeout,
+            timeout=max(self.timeout, float(bounded_wait) + 10.0),
         )
         if resp.status_code == 426:
             raise WorkerProtocolUpgradeError(
@@ -1966,9 +1971,32 @@ def run_worker_loop(
                         else:
                             prefetched_item = candidate
                             job = candidate.job
+            claim_wait_sec = 0
+            claim_elapsed = 0.0
             if job is None:
+                if (
+                    models_active
+                    and (time.monotonic() - last_active) >= current_tuning.idle_unload_sec
+                ):
+                    LOGGER.info("Unloading idle models after %.0fs", current_tuning.idle_unload_sec)
+                    _unload_all()
+                if not config.once and sleep_fn is None and not stop.is_set():
+                    max_wait = max(0.0, config.poll_interval_sec)
+                    if models_active:
+                        idle_left = max(
+                            0.0,
+                            current_tuning.idle_unload_sec - (time.monotonic() - last_active),
+                        )
+                        max_wait = min(max_wait, math.ceil(idle_left))
+                    claim_wait_sec = min(25, int(max_wait))
                 try:
-                    job = client.claim_job(capabilities, telemetry=_telemetry_snapshot())
+                    claim_started = time.monotonic()
+                    job = client.claim_job(
+                        capabilities,
+                        telemetry=_telemetry_snapshot(),
+                        wait_sec=claim_wait_sec,
+                    )
+                    claim_elapsed = time.monotonic() - claim_started
                     consecutive_claim_errors = 0
                 except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
@@ -2117,7 +2145,13 @@ def run_worker_loop(
             if sleep_fn is not None:
                 sleep_fn(config.poll_interval_sec)
             else:
-                stop.wait(timeout=config.poll_interval_sec)
+                remaining_sleep = (
+                    0.05
+                    if claim_wait_sec > 0 and claim_elapsed >= max(0.5, claim_wait_sec * 0.8)
+                    else max(0.0, config.poll_interval_sec - claim_elapsed)
+                )
+                if remaining_sleep > 0:
+                    stop.wait(timeout=remaining_sleep)
 
         return 0
     finally:

@@ -44,6 +44,7 @@ Request:
 {
   "worker_name": "company-pc",
   "protocol_version": 1,
+  "wait_sec": 25,
   "capabilities": {
     "job_types": ["transcribe", "audiobook", "voiceprint_only", "lyrics_align", "text_embed"],
     "text_embed": true,

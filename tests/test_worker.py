@@ -1329,3 +1329,62 @@ def test_lyrics_align_invalid_line_ids_fails_non_retryable() -> None:
     assert len(fail_bodies) == 1
     assert fail_bodies[0]["error_code"] == "invalid_lyrics_line_ids"
     assert fail_bodies[0]["retryable"] is False
+
+
+def test_claim_job_long_poll_wait_sec_and_loop_wakeup() -> None:
+    seen_waits: list[int | None] = []
+    seen_timeouts: list[float | None] = []
+    stop_event = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/claim"):
+            payload = json.loads(request.read().decode("utf-8"))
+            seen_waits.append(payload.get("wait_sec"))
+            ext_timeout = request.extensions.get("timeout", {})
+            seen_timeouts.append(ext_timeout.get("read"))
+            stop_event.set()
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client = WildStringWorkerClient(
+        "https://nas.example.com",
+        "tok",
+        "pc-longpoll",
+        timeout=5.0,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert client.claim_job({"job_types": ["text_embed"]}, wait_sec=40) is None
+    assert seen_waits == [25]
+    assert seen_timeouts[0] is not None and seen_timeouts[0] >= 35.0
+
+    seen_waits.clear()
+    stop_event.clear()
+    cfg = WorkerConfig(
+        server_url="https://nas.example.com",
+        token="tok",
+        worker_name="pc-longpoll",
+        poll_interval_sec=30.0,
+        once=False,
+        job_types=("voiceprint_only",),
+    )
+
+    class _StubVp:
+        embedder_id = "campplus-onnx"
+        embedding_model_id = "campplus"
+
+        def extract(self, *_a, **_kw):
+            return {}
+
+        def unload(self) -> None:
+            return None
+
+    rc = run_worker_loop(
+        cfg,
+        client,
+        None,
+        WorkerRuntime("cpu", "float32", 180.0, "cpu"),
+        voiceprint_extractor=_StubVp(),
+        stop_event=stop_event,
+    )
+    assert rc == 0
+    assert seen_waits == [25]
