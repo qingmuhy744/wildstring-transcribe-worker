@@ -18,10 +18,11 @@ from wildstring_transcribe.text_embed import DEFAULT_EMBED_REVISION, TextEmbedde
 
 CPU = WorkerRuntime("cpu", "float32", 180, "cpu")
 MODEL_ID = "Qwen/Qwen3-Embedding-0.6B"
+LONG_QUERY = " orange" * 8187 + " keep" + " drop" * 8
 ITEMS = [
     TextEmbedItem("q1", "橘子", "query"),
-    TextEmbedItem("d1", " 文档原文\n", "document", "ignored"),
-    TextEmbedItem("q2", "orange", "query", "Find fruit"),
+    TextEmbedItem("d1", " 文档\x00e\u0301👩‍💻\n", "document", "ignored"),
+    TextEmbedItem("q2", LONG_QUERY, "query", "Find fruit"),
 ]
 
 
@@ -112,8 +113,8 @@ def test_encode_batch_and_unload(hf, device: str, dtype: str) -> None:
     tokenizer.assert_called_once_with(
         [
             "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:橘子",
-            " 文档原文\n",
-            "Instruct: Find fruit\nQuery:orange",
+            " 文档\x00e\u0301👩‍💻\n",
+            f"Instruct: Find fruit\nQuery:{LONG_QUERY}",
         ],
         padding=True,
         truncation=True,
@@ -130,11 +131,36 @@ def test_encode_batch_and_unload(hf, device: str, dtype: str) -> None:
 
     embedder.encode(ITEMS)
     load_model.assert_called_once_with(MODEL_ID, revision=DEFAULT_EMBED_REVISION, dtype=dtype)
+    torch.cuda.empty_cache.assert_not_called()
+    embedder.unload()
     embedder.unload()
     assert torch.mps.empty_cache.call_count == (3 if device == "mps" else 0)
     assert torch.cuda.empty_cache.call_count == (1 if device.startswith("cuda") else 0)
     embedder.encode(ITEMS)
     assert load_model.call_count == 2
+
+
+def test_hf_truncates_after_8192_tokens_including_instruction(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    # A local vocabulary makes the boundary deterministic without downloading Qwen.
+    vocab = {"<unk>": 0, "<pad>": 1, "orange": 2, "keep": 3, "drop": 4}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>")
+    model = Mock()
+    model.to.return_value.eval.return_value = model
+    model.return_value.last_hidden_state = torch.ones(1, 1, 1024).expand(1, 8192, -1)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", Mock(return_value=tokenizer))
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", Mock(return_value=model))
+
+    TextEmbedder(CPU, MODEL_ID).encode([ITEMS[2]])
+    ids = model.call_args.kwargs["input_ids"]
+    # Four prompt tokens, 8187 oranges, then exactly one "keep".
+    assert ids.shape == (1, 8192)
+    assert ids[0, -1].item() == vocab["keep"]
 
 
 @pytest.mark.parametrize("width,value", [(1024, 0), (1024, np.nan), (256, 1)])
