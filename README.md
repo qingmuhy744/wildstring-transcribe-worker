@@ -212,6 +212,31 @@ WILDSTRING_TUNING_MODE=fixed WILDSTRING_CHUNK_SEC=240 uv run wildstring-transcri
 
 See [docs/worker-protocol-v1.md](docs/worker-protocol-v1.md) for the complete server contract, [docs/voiceprint-benchmark.md](docs/voiceprint-benchmark.md) for the voiceprint model benchmark, and [docs/lyrics-alignment-benchmark.md](docs/lyrics-alignment-benchmark.md) for the lyrics forced-alignment benchmark.
 
+## Offline handwriting OCR evaluation
+
+Keep cropped line images and the UTF-8 JSONL manifest under `runs/`. Provide one object per line. Image paths are absolute or relative to the manifest. The baseline is the stored OCR output, which may be an empty string.
+
+```json
+{"image":"lines/001.png","ground_truth":"王明","baseline_text":"王铭","category":"中文人名"}
+```
+
+Check the manifest and image paths and score the baseline using only the standard library.
+
+```bash
+uv run --frozen python scripts/eval_handwriting_ocr.py \
+  --manifest runs/handwriting/manifest.jsonl --output-dir runs/handwriting/dry --dry-run
+```
+
+For inference, prepare a separate Python environment with PaddleOCR 3.x and PaddlePaddle 3.x (`paddlepaddle-gpu` for CUDA). Use an unpacked [PP-OCRv5_mobile_rec inference model](https://www.paddleocr.ai/latest/en/version3.x/module_usage/text_recognition.html) and run the script in that environment. Set `--device gpu:0` to use CUDA.
+
+```bash
+python scripts/eval_handwriting_ocr.py \
+  --manifest runs/handwriting/manifest.jsonl --output-dir runs/handwriting/mobile \
+  --model-dir pretrained/PP-OCRv5_mobile_rec_infer --device cpu
+```
+
+`report.md` and `report.json` aggregate scores overall and by category. CER divides total character edits by total reference characters. Exact match counts whole lines, preserving case, spaces and punctuation. P50/P95 cover single-image predictions including the first image and decoding, excluding model initialization. Peak memory is process RSS on Linux/macOS or peak working set on Windows with `psutil`. GPU memory is peak Paddle CUDA tensor allocation. Unmeasured values appear as `null` in JSON and `未测` in Markdown.
+
 ## Development
 
 ```bash
