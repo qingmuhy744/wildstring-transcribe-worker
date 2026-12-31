@@ -11,6 +11,7 @@ import platform
 import re
 import socket
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,8 @@ from wildstring_transcribe.runtime import (
     resolve_model_source,
     resolve_runtime,
 )
-from wildstring_transcribe.schemas import validate_player_segments
+from wildstring_transcribe.schemas import TextEmbedItem, validate_player_segments
+from wildstring_transcribe.text_embed import TextEmbedder
 from wildstring_transcribe.voiceprint import (
     VoiceprintBackend,
     create_voiceprint_extractor,
@@ -54,6 +56,8 @@ from wildstring_transcribe.voiceprint import (
     resolve_onnx_voiceprint_path,
 )
 from wildstring_transcribe.worker import (
+    DEFAULT_EMBED_BATCH_SIZE,
+    DEFAULT_JOB_TYPES,
     WildStringWorkerClient,
     WorkerAuthError,
     WorkerConfig,
@@ -279,20 +283,17 @@ def _parse_formats(raw: str) -> list[str]:
 
 def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]:
     if not raw or raw.strip().lower() == "auto":
-        return (
-            ("transcribe", "audiobook", "lyrics_align")
-            if no_voiceprint
-            else ("transcribe", "audiobook", "voiceprint_only", "lyrics_align")
+        return tuple(
+            jt for jt in DEFAULT_JOB_TYPES if not (no_voiceprint and jt == "voiceprint_only")
         )
-    valid = {"transcribe", "audiobook", "voiceprint_only", "lyrics_align"}
     chosen: list[str] = []
     for part in raw.split(","):
         jt = part.strip().lower()
         if not jt:
             continue
-        if jt not in valid:
+        if jt not in DEFAULT_JOB_TYPES:
             raise SystemExit(
-                f"Unsupported job type {jt!r}; choose from transcribe, audiobook, voiceprint_only, lyrics_align"
+                f"Unsupported job type {jt!r}; choose from {', '.join(DEFAULT_JOB_TYPES)}"
             )
         if jt not in chosen:
             chosen.append(jt)
@@ -473,7 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument(
         "--job-types",
         default=_env_str("WILDSTRING_WORKER_JOB_TYPES", "auto"),
-        help="Default auto enables transcribe, audiobook, voiceprint_only and lyrics_align when installed. Pass a comma-separated list to restrict jobs.",
+        help="Default auto enables transcribe, audiobook, voiceprint_only, lyrics_align and text_embed when installed. Pass a comma-separated list to restrict jobs.",
     )
     worker_p.add_argument(
         "--poll-interval",
@@ -577,6 +578,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional target max single-song wait in seconds (bounds chunk length downward only).",
     )
     _add_backend_options(worker_p)
+    worker_p.add_argument(
+        "--embed-batch-size",
+        type=int,
+        default=DEFAULT_EMBED_BATCH_SIZE,
+        help="Maximum texts per inference batch (default: %(default)s).",
+    )
+
+    embed_p = sub.add_parser("embed-text", help="Measure query/document cosine similarity locally.")
+    _add_env_options(embed_p, suppress_default=True)
+    embed_p.add_argument("--query", required=True)
+    embed_p.add_argument("--document", required=True)
+    embed_p.add_argument("--instruction", help="Retrieval instruction for the query.")
+    embed_p.add_argument("--device", default=_env_str("WILDSTRING_DEVICE", "auto"))
+    embed_p.add_argument("--dtype", default=_env_str("WILDSTRING_DTYPE", "auto"))
+    for command in (worker_p, embed_p):
+        command.add_argument(
+            "--embed-model",
+            help="Qwen3-Embedding-0.6B directory or Hugging Face repo ID (WILDSTRING_EMBED_MODEL).",
+        )
 
     align_p = sub.add_parser(
         "align-lyrics",
@@ -943,6 +963,46 @@ def _resolve_tuning_field_sources(
     return sources
 
 
+def _check_embed_dependencies(*, auto: bool = False) -> bool:
+    missing = [m for m in ("torch", "transformers") if importlib.util.find_spec(m) is None]
+    if not missing:
+        return True
+    message = (
+        f"text_embed requires {', '.join(missing)}. Install with `uv sync --frozen --extra hf`."
+    )
+    if not auto:
+        raise SystemExit(message)
+    LOGGER.warning("Skipping %s", message)
+    return False
+
+
+def _cmd_embed_text(args: argparse.Namespace) -> int:
+    _check_embed_dependencies()
+    if not args.query.strip() or not args.document.strip():
+        raise SystemExit("--query and --document must be non-empty")
+    runtime = resolve_runtime(device=args.device, dtype=args.dtype)
+    embedder = TextEmbedder(runtime, args.embed_model)
+    items = [
+        TextEmbedItem("q", args.query, "query", args.instruction),
+        TextEmbedItem("d", args.document, "document"),
+    ]
+    started = time.monotonic()
+    try:
+        query, document = embedder.encode(items)
+        result = {
+            "embedding_model": embedder.model_id,
+            "embedding_dim": len(query),
+            "device": runtime.device,
+            "dtype": runtime.dtype,
+            "cosine_similarity": float(query @ document),
+            "elapsed_sec": round(time.monotonic() - started, 6),
+        }
+    finally:
+        embedder.unload()
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def _cmd_worker(
     args: argparse.Namespace,
     *,
@@ -954,8 +1014,12 @@ def _cmd_worker(
         raise SystemExit("--token (or WILDSTRING_WORKER_TOKEN) is required for worker mode")
 
     job_types = _parse_job_types(args.job_types, no_voiceprint=args.no_voiceprint)
-    # Lightweight remote-ASR installs must not claim songs they cannot process.
-    if args.job_types.strip().lower() == "auto":
+    auto = args.job_types.strip().lower() == "auto"
+    if "text_embed" in job_types and not _check_embed_dependencies(auto=auto):
+        job_types = tuple(job for job in job_types if job != "text_embed")
+    if args.embed_batch_size < 1:
+        raise SystemExit("--embed-batch-size must be positive")
+    if auto:
         modules = ["torch", "torchaudio", "transformers", "pypinyin"]
         if args.lyrics_separator == "demucs":
             modules.append("demucs")
@@ -1002,6 +1066,7 @@ def _cmd_worker(
         overlap_sec=args.overlap_sec,
         chunk_target_sec=args.chunk_sec,
         job_types=job_types,
+        embed_batch_size=args.embed_batch_size,
         status_host=args.status_host,
         status_port=args.status_port,
         enable_after_chunk=not bool(args.no_after_chunk),
@@ -1031,6 +1096,9 @@ def _cmd_worker(
             voiceprint_extractor=voiceprint_extractor,
             lyrics_separator=lyrics_separator,
             lyrics_aligner=lyrics_aligner,
+            text_embedder=TextEmbedder(runtime, args.embed_model)
+            if "text_embed" in job_types
+            else None,
         )
     except WorkerAuthError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1095,6 +1163,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "local":
         return _cmd_local(args)
+    if args.command == "embed-text":
+        return _cmd_embed_text(args)
     if args.command == "align-lyrics":
         return _cmd_align_lyrics(args)
     if args.command == "worker":

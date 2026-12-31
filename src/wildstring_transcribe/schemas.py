@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from wildstring_transcribe import EMBEDDING_MODEL_ID, PROTOCOL_VERSION
 
@@ -355,9 +355,58 @@ class CompletePayload:
         return payload
 
 
+@dataclass(slots=True, frozen=True)
+class TextEmbedItem:
+    id: str
+    text: str
+    purpose: Literal["query", "document"]
+    instruction: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TextEmbedItem:
+        if not isinstance(data, dict):
+            raise ValueError("Each text_embed item must be an object")
+        item_id, text = data.get("id"), data.get("text")
+        purpose, instruction = data.get("purpose"), data.get("instruction")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError("text_embed requires a non-empty string id")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text_embed requires non-empty text")
+        if purpose not in ("query", "document"):
+            raise ValueError("text_embed purpose must be query or document")
+        if instruction is not None and not isinstance(instruction, str):
+            raise ValueError("text_embed instruction must be a string")
+        return cls(item_id, text, purpose, instruction)
+
+
+@dataclass(slots=True)
+class TextEmbedPayload:
+    worker_name: str
+    embedding_model: str
+    embedding_dim: int
+    vectors: list[dict[str, Any]]
+    elapsed_sec: float
+    peak_vram_mib: int | None
+
+    def to_worker_dict(self) -> dict[str, Any]:
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "job_type": "text_embed",
+            "worker_name": self.worker_name,
+            "embedding_model": self.embedding_model,
+            "embedding_dim": self.embedding_dim,
+            "vectors": self.vectors,
+            "metrics": {
+                "elapsed_sec": round(self.elapsed_sec, 6),
+                "item_count": len(self.vectors),
+                "peak_vram_mib": self.peak_vram_mib,
+            },
+        }
+
+
 @dataclass(slots=True)
 class ClaimedJob:
-    """Transcription or voiceprint-only job leased from a WildString server."""
+    """Job leased from a WildString server."""
 
     job_id: str
     episode_id: str
@@ -383,6 +432,7 @@ class ClaimedJob:
     track_id: str | None = None
     track_title: str | None = None
     track_artists: list[str] = field(default_factory=list)
+    items: list[TextEmbedItem] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClaimedJob:
@@ -390,7 +440,7 @@ class ClaimedJob:
         if not raw_job_id:
             raise ValueError("Claimed job payload missing 'job_id'")
         job_type = str(data.get("job_type") or "transcribe").strip().lower()
-        if job_type not in {"transcribe", "voiceprint_only", "lyrics_align"}:
+        if job_type not in {"transcribe", "voiceprint_only", "lyrics_align", "text_embed"}:
             raise ValueError(f"Unsupported job_type: {job_type!r}")
         raw_track_id = data.get("track_id")
         track_id = str(raw_track_id).strip() if raw_track_id and str(raw_track_id).strip() else None
@@ -414,6 +464,24 @@ class ClaimedJob:
                 raise ValueError("Invalid audiobook chapter target")
             # Use the existing ASR pipeline's local display label. Results are bound to job_id.
             raw_episode_id = f"book:{data['book_id']}:{chapter}"
+        if job_type == "text_embed":
+            raw_items = data.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("text_embed requires a non-empty items array")
+            items = [TextEmbedItem.from_dict(item) for item in raw_items]
+            if len({item.id for item in items}) != len(items):
+                raise ValueError("text_embed item ids must be unique within a job")
+            return cls(
+                job_id=str(raw_job_id),
+                job_type=job_type,
+                lease_sec=int(data.get("lease_sec") or 600),
+                items=items,
+                episode_id="",
+                source_audio_url=None,
+                nas_audio_url=None,
+                audio_fetch_mode="none",
+                extract_voiceprints=False,
+            )
         if not raw_episode_id:
             missing = "'track_id'" if job_type == "lyrics_align" else "'episode_id'"
             raise ValueError(f"Claimed job payload missing {missing}")

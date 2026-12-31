@@ -33,13 +33,14 @@ from wildstring_transcribe.pipeline import (
     run_transcription_pipeline,
     run_voiceprint_pipeline,
 )
-from wildstring_transcribe.runtime import WorkerRuntime
+from wildstring_transcribe.runtime import WorkerRuntime, get_peak_vram_mib, reset_peak_vram
 from wildstring_transcribe.schemas import (
     AudioTruncatedError,
     ClaimedJob,
     CompletePayload,
     JobCancelledError,
     PipelineMetrics,
+    TextEmbedPayload,
 )
 from wildstring_transcribe.status_web import (
     StatusWebServer,
@@ -47,6 +48,7 @@ from wildstring_transcribe.status_web import (
     sample_gpu_telemetry,
     warm_gpu_telemetry,
 )
+from wildstring_transcribe.text_embed import TextEmbedder
 from wildstring_transcribe.tuning import (
     HardwareFingerprint,
     ResolvedTuning,
@@ -59,6 +61,8 @@ from wildstring_transcribe.voiceprint import VoiceprintBackend
 
 LOGGER = logging.getLogger(__name__)
 
+DEFAULT_JOB_TYPES = ("transcribe", "audiobook", "voiceprint_only", "lyrics_align", "text_embed")
+DEFAULT_EMBED_BATCH_SIZE = 8
 ASR_JOB_TYPES = {"transcribe", "audiobook"}
 MAX_AUDIO_BYTES = 1024 * 1024 * 1024
 SUPPORTED_AUDIO_CODECS = ("opus", "ogg", "mp3", "m4a", "aac", "flac", "wav")
@@ -141,7 +145,7 @@ class WorkerConfig:
     overlap_sec: float = 15.0
     chunk_target_sec: float | None = None
     max_audio_bytes: int = MAX_AUDIO_BYTES
-    job_types: tuple[str, ...] = ("transcribe", "audiobook", "voiceprint_only", "lyrics_align")
+    job_types: tuple[str, ...] = DEFAULT_JOB_TYPES
     status_host: str = "127.0.0.1"
     status_port: int = 0
     enable_after_chunk: bool = True
@@ -156,6 +160,7 @@ class WorkerConfig:
     tuning_field_sources: dict[str, str] | None = None
     tuning_profile_path: Path | None = None
     telemetry_enabled: bool = True
+    embed_batch_size: int = DEFAULT_EMBED_BATCH_SIZE
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int]:
@@ -411,7 +416,16 @@ class WildStringWorkerClient:
             raw_job = data
         else:
             return None
-        return ClaimedJob.from_dict(raw_job)
+        try:
+            return ClaimedJob.from_dict(raw_job)
+        except ValueError as exc:
+            job_id = raw_job.get("job_id") or raw_job.get("id")
+            if raw_job.get("job_type") != "text_embed" or not job_id:
+                raise
+            self.fail_job(
+                str(job_id), str(exc), error_code="invalid_text_embed_job", retryable=False
+            )
+            return None
 
     def download_audio(self, job: ClaimedJob, dest_dir: Path) -> Path:
         return self.download_audio_with_metadata(job, dest_dir).path
@@ -708,7 +722,9 @@ class WildStringWorkerClient:
             LOGGER.warning("Transient error reporting progress for job %s: %s", job_id, exc)
             return {}
 
-    def complete_job(self, job_id: str, payload: CompletePayload) -> dict[str, Any]:
+    def complete_job(
+        self, job_id: str, payload: CompletePayload | TextEmbedPayload
+    ) -> dict[str, Any]:
         resp = self._post_with_retry(
             self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/complete"),
             payload=payload.to_worker_dict(),
@@ -1049,6 +1065,7 @@ def process_claimed_job(
     status_tracker: WorkerStatusTracker | None = None,
     lyrics_separator: VocalSeparator | None = None,
     lyrics_aligner: LyricsAlignerBackend | None = None,
+    text_embedder: TextEmbedder | None = None,
     vocal_cache: VocalStemCache | None = None,
     capabilities: dict[str, Any] | None = None,
     allow_after_chunk: bool = False,
@@ -1058,7 +1075,7 @@ def process_claimed_job(
     effective_chunk_target_sec: float | None = None,
     outcome_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Download audio, execute transcribe/voiceprint_only/lyrics_align, and submit completion."""
+    """Execute a leased job and submit its result while the heartbeat is active."""
     interval = config.lease_heartbeat_sec
     if job.lease_sec > 0:
         interval = min(interval, max(5.0, job.lease_sec / 3.0))
@@ -1081,7 +1098,13 @@ def process_claimed_job(
             telemetry_provider=telemetry_provider,
         )
         heartbeat.start()
-        temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-job-{job.job_id}-"))
+        temp_dir = None
+
+    def check_lease() -> None:
+        if heartbeat.fatal_error is not None:
+            raise heartbeat.fatal_error
+        if cancel_event.is_set():
+            raise JobCancelledError(f"Job {job.job_id} lease lost or cancelled")
 
     try:
         if job.job_type == "voiceprint_only":
@@ -1117,7 +1140,7 @@ def process_claimed_job(
                     error_code="missing_lyrics_text",
                     retryable=False,
                 )
-        else:
+        elif job.job_type != "text_embed":
             raise WorkerJobError(
                 f"Unsupported job_type: {job.job_type!r}",
                 error_code="unsupported_job_type",
@@ -1136,42 +1159,11 @@ def process_claimed_job(
         if status_tracker is not None:
             status_tracker.mark_job_claimed(
                 job_id=job.job_id,
-                episode_id=job.track_id or job.episode_id,
+                episode_id=job.track_id or job.episode_id or None,
                 job_type=job.job_type,
                 fetch_mode=job.audio_fetch_mode,
                 audio_duration_sec=job.audio_duration_sec,
             )
-
-        if prefetched is not None:
-            download = prefetched.download
-            dl_sec = prefetched.download_sec
-            pre_wav = prefetched.wav16k_path
-            pre_dur = prefetched.duration_sec
-            initial_stages: dict[str, float] = {
-                "download": round(dl_sec, 3),
-                "preprocess": round(prefetched.preprocess_sec, 3),
-            }
-        else:
-            dl_started = time.monotonic()
-            download = client.download_audio_with_metadata(job, temp_dir)
-            dl_sec = time.monotonic() - dl_started
-            pre_wav = None
-            pre_dur = None
-            initial_stages = {"download": round(dl_sec, 3)}
-
-        if status_tracker is not None:
-            status_tracker.mark_job_downloaded(
-                audio_source=download.audio_source,
-                downloaded_bytes=download.downloaded_bytes,
-            )
-        LOGGER.info(
-            "Audio ready for job %s via %s (%.2f MiB in %.1fs)",
-            job.job_id,
-            download.audio_source,
-            download.downloaded_bytes / (1024 * 1024),
-            dl_sec,
-        )
-        reported_sha256 = download.sha256 if download.audio_source != "nas_compact" else None
 
         def on_progress(stage: str, chunk: int, total_chunks: int, elapsed_sec: float) -> None:
             heartbeat.update(stage, chunk, total_chunks)
@@ -1201,6 +1193,82 @@ def process_claimed_job(
                 and (total_chunks <= 2 or chunk >= max(1, total_chunks - 2))
             ):
                 on_start_prefetch()
+
+        if job.job_type == "text_embed":
+            if text_embedder is None:
+                raise WorkerJobError(
+                    "No text embedding model configured",
+                    error_code="unsupported_job_type",
+                    retryable=False,
+                )
+            started = time.monotonic()
+            reset_peak_vram(runtime.device)
+            size = config.embed_batch_size
+            total = (len(job.items) + size - 1) // size
+            vectors = []
+            on_progress("embedding", 0, total, 0.0)
+            for offset in range(0, len(job.items), size):
+                check_lease()
+                batch = job.items[offset : offset + size]
+                embeddings = text_embedder.encode(batch)
+                vectors.extend(
+                    {"id": item.id, "embedding": row.tolist()}
+                    for item, row in zip(batch, embeddings, strict=True)
+                )
+                check_lease()
+                on_progress("embedding", offset // size + 1, total, time.monotonic() - started)
+
+            text_payload = TextEmbedPayload(
+                worker_name=config.worker_name,
+                embedding_model=text_embedder.model_id,
+                embedding_dim=text_embedder.embedding_dim,
+                vectors=vectors,
+                elapsed_sec=time.monotonic() - started,
+                peak_vram_mib=get_peak_vram_mib(runtime.device),
+            )
+            check_lease()
+            result = client.complete_job(job.job_id, text_payload)
+            wall_sec = time.monotonic() - started
+            if outcome_sink is not None:
+                outcome_sink.update(wall_sec=wall_sec, peak_vram_mib=text_payload.peak_vram_mib)
+            if status_tracker is not None:
+                status_tracker.mark_job_finished(status="completed", elapsed_sec=wall_sec)
+            LOGGER.info(
+                "Completed text_embed job %s (%d items, %.2fs)", job.job_id, len(vectors), wall_sec
+            )
+            return result
+
+        if prefetched is not None:
+            download = prefetched.download
+            dl_sec = prefetched.download_sec
+            pre_wav = prefetched.wav16k_path
+            pre_dur = prefetched.duration_sec
+            initial_stages: dict[str, float] = {
+                "download": round(dl_sec, 3),
+                "preprocess": round(prefetched.preprocess_sec, 3),
+            }
+        else:
+            temp_dir = Path(tempfile.mkdtemp(prefix=f"wildstring-job-{job.job_id}-"))
+            dl_started = time.monotonic()
+            download = client.download_audio_with_metadata(job, temp_dir)
+            dl_sec = time.monotonic() - dl_started
+            pre_wav = None
+            pre_dur = None
+            initial_stages = {"download": round(dl_sec, 3)}
+
+        if status_tracker is not None:
+            status_tracker.mark_job_downloaded(
+                audio_source=download.audio_source,
+                downloaded_bytes=download.downloaded_bytes,
+            )
+        LOGGER.info(
+            "Audio ready for job %s via %s (%.2f MiB in %.1fs)",
+            job.job_id,
+            download.audio_source,
+            download.downloaded_bytes / (1024 * 1024),
+            dl_sec,
+        )
+        reported_sha256 = download.sha256 if download.audio_source != "nas_compact" else None
 
         def on_chunk_boundary(done_idx: int, total_chunks: int) -> None:
             if (
@@ -1442,11 +1510,7 @@ def process_claimed_job(
                 initial_stage_seconds=initial_stages,
             )
 
-        if heartbeat.fatal_error is not None:
-            raise heartbeat.fatal_error
-        if cancel_event.is_set():
-            raise JobCancelledError(f"Job {job.job_id} cancelled before upload")
-
+        check_lease()
         upload_started = time.monotonic()
         result = client.complete_job(job.job_id, payload)
         upload_sec = time.monotonic() - upload_started
@@ -1499,7 +1563,8 @@ def process_claimed_job(
         raise
     finally:
         heartbeat.stop()
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def run_worker_loop(
@@ -1511,6 +1576,7 @@ def run_worker_loop(
     *,
     lyrics_separator: VocalSeparator | None = None,
     lyrics_aligner: LyricsAlignerBackend | None = None,
+    text_embedder: TextEmbedder | None = None,
     stop_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
@@ -1520,22 +1586,18 @@ def run_worker_loop(
     prev_sigterm = None
     engine = ensure_transcription_engine(transcriber) if transcriber is not None else None
 
-    effective_job_types: list[str] = []
-    for jt in config.job_types:
-        if jt in ASR_JOB_TYPES and engine is not None and jt not in effective_job_types:
-            effective_job_types.append(jt)
-        elif (
-            jt == "voiceprint_only"
-            and voiceprint_extractor is not None
-            and jt not in effective_job_types
-        ):
-            effective_job_types.append(jt)
-        elif jt == "lyrics_align" and lyrics_aligner is not None and jt not in effective_job_types:
-            effective_job_types.append(jt)
+    backends = {
+        "transcribe": engine,
+        "audiobook": engine,
+        "voiceprint_only": voiceprint_extractor,
+        "lyrics_align": lyrics_aligner,
+        "text_embed": text_embedder,
+    }
+    effective_job_types = [
+        jt for jt in dict.fromkeys(config.job_types) if backends.get(jt) is not None
+    ]
     if not effective_job_types:
-        raise ValueError(
-            "Worker has no runnable job types (configure a transcription engine, voiceprint backend, or lyrics aligner)"
-        )
+        raise ValueError("Worker has no runnable job types (configure a matching backend)")
 
     if threading.current_thread() is threading.main_thread():
 
@@ -1683,6 +1745,12 @@ def run_worker_loop(
             lyrics_separator.separator_id if lyrics_separator is not None else None
         ),
     }
+    if "text_embed" in effective_job_types:
+        capabilities.update(
+            text_embed=True,
+            embedding_model=text_embedder.model_id,
+            embedding_dim=text_embedder.embedding_dim,
+        )
     if can_after_chunk:
         capabilities["after_chunk"] = True
 
@@ -1808,6 +1876,8 @@ def run_worker_loop(
             lyrics_separator.unload()
         if lyrics_aligner is not None:
             lyrics_aligner.unload()
+        if text_embedder is not None:
+            text_embedder.unload()
         models_active = False
         active_model_family = None
         tracker.mark_models_unloaded()
@@ -1817,6 +1887,8 @@ def run_worker_loop(
         if active_model_family is not None and active_model_family != target_family:
             if active_model_family == "transcribe" and engine is not None:
                 engine.unload()
+            elif active_model_family == "text_embed" and text_embedder is not None:
+                text_embedder.unload()
             elif active_model_family == "lyrics_align":
                 if lyrics_separator is not None:
                     lyrics_separator.unload()
@@ -1923,7 +1995,7 @@ def run_worker_loop(
 
             if job is not None:
                 models_active = True
-                if job.job_type in {"transcribe", "lyrics_align"}:
+                if job.job_type in {"transcribe", "lyrics_align", "text_embed"}:
                     _prepare_model_family(job.job_type)
                 outcome_sink: dict[str, Any] = {}
                 try:
@@ -1937,6 +2009,7 @@ def run_worker_loop(
                         status_tracker=tracker,
                         lyrics_separator=lyrics_separator,
                         lyrics_aligner=lyrics_aligner,
+                        text_embedder=text_embedder,
                         vocal_cache=vocal_cache,
                         capabilities=capabilities,
                         allow_after_chunk=can_after_chunk,
@@ -1985,6 +2058,8 @@ def run_worker_loop(
                 except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
                 except JobCancelledError as exc:
+                    if job.job_type == "text_embed" and text_embedder is not None:
+                        text_embedder.unload()
                     LOGGER.info("Job %s stopped by server: %s", job.job_id, exc)
                 except Exception as exc:
                     consecutive_job_failures += 1

@@ -178,7 +178,7 @@ def reset_peak_vram(device_str: str, *, torch_module: Any = None) -> None:
     if torch_mod is None:
         return
     if device_str.startswith("cuda") and _has_cuda(torch_mod):
-        torch_mod.cuda.reset_peak_memory_stats()
+        torch_mod.cuda.reset_peak_memory_stats(device_str)
 
 
 def get_peak_vram_mib(device_str: str, *, torch_module: Any = None) -> int | None:
@@ -187,7 +187,7 @@ def get_peak_vram_mib(device_str: str, *, torch_module: Any = None) -> int | Non
     if torch_mod is None:
         return None
     if device_str.startswith("cuda") and _has_cuda(torch_mod):
-        peak_bytes = int(torch_mod.cuda.max_memory_allocated())
+        peak_bytes = int(torch_mod.cuda.max_memory_allocated(device_str))
         return int(round(peak_bytes / (1024 * 1024)))
     return None
 

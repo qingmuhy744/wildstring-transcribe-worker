@@ -994,7 +994,7 @@ def test_after_chunk_capability_and_priority_lyrics_preemption() -> None:
 @pytest.mark.parametrize(
     "asr_types", [("transcribe",), ("audiobook",), ("transcribe", "audiobook")]
 )
-def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, ...]) -> None:
+def test_bounded_1slot_prefetch_preserves_hotwords_and_priority(asr_types: tuple[str, ...]) -> None:
     from wildstring_transcribe.lyrics_align import AlignedLyricLine, NoneVocalSeparator
 
     pod_wav = _wav_bytes(3.0)
@@ -1003,6 +1003,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, .
     prefetch_audio_served = threading.Event()
     order_completed: list[str] = []
     before_prefetch_claims: list[dict] = []
+    prompts: list[str] = []
     progress_calls: list[tuple[str, str]] = []
     prefetch_claimed = False
     pod1_claimed = False
@@ -1027,6 +1028,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, .
                         json={
                             "job_id": "job-pod-prefetched",
                             **target(1),
+                            "hotwords": [" 吴承瀚 ", "光遗传学", "吴承瀚"],
                             "job_type": "transcribe",
                             "audio_fetch_mode": "nas_only",
                             "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-prefetched/audio",
@@ -1063,6 +1065,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, .
                     json={
                         "job_id": "job-pod-1",
                         **target(0),
+                        "hotwords": ["徐涛"],
                         "job_type": "transcribe",
                         "audio_fetch_mode": "nas_only",
                         "nas_audio_url": "/api/v1/podcasts/transcription-jobs/job-pod-1/audio",
@@ -1094,6 +1097,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, .
             # Wait deterministically for the background prefetch thread to download + normalize
             import time
 
+            prompts.append(prompt)
             if prefetch_audio_served.wait(timeout=3.0):
                 time.sleep(0.35)
             return super().transcribe_chunk(
@@ -1149,6 +1153,7 @@ def test_bounded_1slot_prefetch_and_priority_not_blocked(asr_types: tuple[str, .
     )
     assert rc == 0
     assert prefetch_claimed is True
+    assert [prompt.split("热词提示：")[-1] for prompt in prompts] == ["徐涛", "吴承瀚、光遗传学"]
     assert len(before_prefetch_claims) >= 2
     # Pre-inference progress check confirmed the prefetched lease before transcribing
     assert ("job-pod-prefetched", "chunking") in progress_calls
