@@ -23,7 +23,7 @@ The wheel does not bundle model weights, FFmpeg or GPU drivers. Use the source a
 ## Prerequisites
 
 - Python `>=3.11,<3.14`
-- `ffmpeg` and `ffprobe` on `PATH`
+- `ffmpeg` and `ffprobe` on `PATH` for audio jobs
 - [`uv`](https://docs.astral.sh/uv/) (recommended)
 
 ## Installation
@@ -65,10 +65,11 @@ docker run -d --name wildstring-vp-worker \
 ## Reusing Local Model Weights
 
 By default, `wildstring-transcribe` checks:
-1. CLI flags `--model` / `--voiceprint-model`
-2. Environment variables `WILDSTRING_TRANSCRIBE_MODEL` / `WILDSTRING_CAMPPLUS_MODEL` / `WILDSTRING_WESPEAKER_MODEL` / `WILDSTRING_ECAPA_MODEL`
+1. CLI flags `--model` / `--voiceprint-model` / `--embed-model`
+2. Environment variables `WILDSTRING_TRANSCRIBE_MODEL` / `WILDSTRING_CAMPPLUS_MODEL` / `WILDSTRING_WESPEAKER_MODEL` / `WILDSTRING_ECAPA_MODEL` / `WILDSTRING_EMBED_MODEL`
 3. Cache directory `$WILDSTRING_TRANSCRIBE_CACHE_DIR` (defaults to `~/.cache/wildstring-transcribe/`):
    - `~/.cache/wildstring-transcribe/moss-transcribe-diarize`
+   - `~/.cache/wildstring-transcribe/qwen3-embedding-0.6b`
    - `~/.cache/wildstring-transcribe/voiceprint/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` (auto-downloaded on first run if absent)
    - `~/.cache/wildstring-transcribe/spkrec-ecapa-voxceleb` (optional `ecapa-speechbrain` backend)
 4. Hugging Face Hub defaults when local cache is absent.
@@ -114,6 +115,21 @@ uv run --extra lyrics-align wildstring-transcribe align-lyrics song.flac \
 
 Outputs `aligned.lrc`, `aligned.elrc` (word-timed), and `wildstring_lyrics.json` (`wildstring.sidecar.lyrics.v1` compatible). Automatically routes Chinese songs to native Hanzi CTC (`wav2vec2-large-xlsr-53-chinese-zh-cn`) and English/multilingual songs to `MMS-FA`.
 
+### Text embeddings (source checkout)
+
+Use the existing `hf` extra for text-only machines. The `all` extra also includes it. To measure one query/document pair locally or run a text-only worker with the server credentials below, run the corresponding command.
+
+```bash
+uv run --frozen --extra hf wildstring-transcribe embed-text \
+  --query "什么是光遗传学？" --document "光遗传学用光控制神经元的活动。" \
+  --instruction "查找回答问题的播客片段"
+uv run --frozen --extra hf wildstring-transcribe worker --job-types text_embed --embed-batch-size 8
+```
+
+`embed-text` prints JSON with the model ID, dimension, device, dtype, cosine similarity and elapsed seconds including model load. Omit `--instruction` for the default retrieval prompt. Both commands accept `--device`, `--dtype` and `--embed-model`. Use a local copy of [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/tree/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3) for offline use. Local paths report the canonical model ID. An explicit Hugging Face mirror (`org/model`) reports its own ID and must serve compatible 1024-dimensional weights.
+
+For [Worker Protocol v1 §3.8](docs/worker-protocol-v1.md#38-text_embed-文本向量), the server should match `capabilities.job_types` containing `text_embed`, `text_embed: true`, `embedding_model` and `embedding_dim`. Return `job_id`, `job_type: "text_embed"`, `lease_sec` and `items: [{id, text, purpose, instruction?}]`. Queries receive an instruction and documents are encoded verbatim. The worker posts `protocol_version: 1`, `job_type`, `worker_name`, the same model and dimension, ordered `vectors: [{id, embedding}]` and `metrics` (`elapsed_sec`, `item_count`, `peak_vram_mib`). The server can store these L2-normalized float32 vectors in pgvector. No audio download is involved.
+
 ### WildString Pull Worker
 
 Copy `.env.example` to `.env` (gitignored; restrict with `chmod 600 .env`) or `~/.config/wildstring-transcribe/worker.env` so tokens never appear in shell history:
@@ -126,7 +142,7 @@ chmod 600 .env
 
 The CLI automatically loads `./.env` (fallback `~/.config/wildstring-transcribe/worker.env`) with precedence **CLI flags > shell env vars > `.env` > defaults** (override with `--env-file <path>` or disable with `--no-env-file`).
 
-By default, `make worker`, `make worker-once` and the corresponding Paseo scripts (`worker`, `worker-once`) enable podcast and audiobook transcription, voiceprints, and lyrics alignment. The CLI defaults to `--job-types auto` and skips lyrics when optional modules are missing. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
+By default, `make worker`, `make worker-once` and the corresponding Paseo scripts (`worker`, `worker-once`) enable podcast and audiobook transcription, voiceprints, lyrics alignment and text embeddings. The CLI defaults to `--job-types auto` and skips lyrics alignment or text embeddings independently when optional modules are missing. For servers without `text_embed` support, set an explicit audio job list until both sides are upgraded. Models load on demand. Set `--job-types transcribe,voiceprint_only` or `WILDSTRING_WORKER_JOB_TYPES` to restrict the node. Existing explicit settings take precedence. The voiceprint-only container keeps its single job type.
 
 Run once to drain a single queued job and exit:
 
@@ -165,6 +181,7 @@ Set `WILDSTRING_WORKER_JOB_TYPES` or pass `--job-types` on each machine. Choose 
 | Audiobook chapters, including storytelling | `audiobook` |
 | Podcast episodes and speaker backfill | `transcribe,voiceprint_only` |
 | Lyrics alignment | `lyrics_align` |
+| Text embeddings | `text_embed` |
 | All installed capabilities | `auto` |
 | Books and podcasts, including speaker backfill | `audiobook,transcribe,voiceprint_only` |
 

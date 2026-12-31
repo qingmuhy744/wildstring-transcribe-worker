@@ -12,7 +12,8 @@ This document defines the HTTP pull contract between stateless compute nodes (`w
   - Stateless; holds no database, no LLM API keys, and no user credentials.
   - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v1 payload**.
   - Supports both full `transcribe` jobs (ASR + diarization + optional voiceprints) and lightweight `voiceprint_only` jobs (extracting cluster centroids and cue seeds over pre-transcribed `input_segments`, e.g. in a dedicated NAS worker container after cloud ASR).
-  - Pulls queued jobs matching its advertised `capabilities`, downloads audio (direct RSS source with `audio_sha256` / duration DAI check first, compact/original NAS audio fallback), normalizes to 16 kHz mono WAV, runs the selected pipeline, and submits standardized results with idempotent retries.
+  - Encodes `text_embed` jobs directly from text. The server owns document selection, indexing, retrieval and storage.
+  - Pulls queued jobs matching its advertised `capabilities`. For audio jobs it downloads audio (direct RSS source with `audio_sha256` / duration DAI check first, compact/original NAS audio fallback), normalizes to 16 kHz mono WAV, runs the selected pipeline, and submits standardized results with idempotent retries.
 - **WildString Server (NAS)**
   - Owns worker authentication (`transcription_workers` table storing SHA-256 hashes of per-node bearer tokens), user library isolation, job lease scheduling, and SSE notifications (`GET /api/v1/events`).
   - All worker routes live under `/api/v1/podcasts/transcription-jobs/...` (`podcasts` is already exempt from `LibraryAccess` music-library middleware) and authenticate solely via a dedicated worker bearer dependency.
@@ -44,7 +45,10 @@ Request:
   "worker_name": "company-pc",
   "protocol_version": 1,
   "capabilities": {
-    "job_types": ["transcribe", "audiobook", "voiceprint_only", "lyrics_align"],
+    "job_types": ["transcribe", "audiobook", "voiceprint_only", "lyrics_align", "text_embed"],
+    "text_embed": true,
+    "embedding_model": "Qwen/Qwen3-Embedding-0.6B",
+    "embedding_dim": 1024,
     "engines": ["moss-hf"],
     "engine": "moss-hf",
     "backend": "moss-hf",
@@ -188,7 +192,7 @@ Request:
 }
 ```
 
-`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`, `"separating"`, `"aligning"`.
+`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`, `"separating"`, `"aligning"`, `"embedding"`.
 
 Responses:
 - `200 OK`: `{"ok": true, "cancelled": false, "priority_pending": false, "lease_expires_at": "2026-12-16T08:10:00Z"}`
@@ -304,7 +308,7 @@ Request:
 }
 ```
 
-Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `invalid_lyrics_line_ids`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
+Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `invalid_lyrics_line_ids`, `invalid_text_embed_job`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
 
 ### 3.6 `lyrics_align` Job Type
 
@@ -332,6 +336,49 @@ Complete payload sets `job_type = "lyrics_align"` and includes `lyrics_result`:
 节点在 `capabilities.job_types` 中独立声明 `audiobook`（有声书章节）和 `transcribe`（播客单集），可任意组合。声纹补提取和歌词校准各有独立类型。内容模式由服务端下发，评书按单人演播展示，不改变领取范围。服务端需独立授予书库访问权限。章节任务仍为 `transcribe`，以 `book_id` 与从零开始的 `chapter_index` 指定目标，省略 `episode_id`。限 `nas_only`，只从任务音频入口下载本章，`extract_voiceprints=false`。时间码以章首为零，结果按原任务 ID 提交。节点无需接触电子书正文。
 
 整卡型号、显存总量、占用等仅来自驱动的 nvidia-smi 采样。采样过期则省略对应值，禁止使用 CUDA 可见容量填补。PyTorch 仅上报进程分配、预留及峰值。
+
+播客和章节都可以在 `transcribe` 任务顶层下发 `hotwords: string[]`。MOSS 在每个分片的提示词末尾追加热词，按下发顺序去掉首尾空白、空词和重复项，最多保留 80 个。Show Notes 词表由服务端生成。
+
+### 3.8 `text_embed` 文本向量
+
+沿用 v1 的鉴权、任务路径、租约和幂等键。普通 `claim` 的 `capabilities` 见 §3.1。服务端按本次 `job_types` 分配任务，只有包含 `text_embed` 时才可派发文本任务。节点启用此能力时同时声明 `text_embed: true`、`embedding_model`（完整仓库 ID）与 `embedding_dim`（整数）。`voiceprint_model` 仍专指声纹。仅处理文本的节点上报 `job_types: ["text_embed"]`、`engines: []` 和 `voiceprint: false`。
+
+**领取响应**可以直接返回下例，也可以包装在 `{"job": ...}` 中。无需音频、`episode_id` 或 `track_id`。
+
+```json
+{
+  "job_id": "embed-42",
+  "job_type": "text_embed",
+  "lease_sec": 600,
+  "items": [
+    {"id": "q-1", "purpose": "query", "instruction": "查找回答问题的播客片段", "text": "什么是光遗传学？"},
+    {"id": "seg-9", "purpose": "document", "text": "光遗传学用光控制神经元的活动。"}
+  ]
+}
+```
+
+- `items` 是非空数组。每项的 `id` 和 `text` 均为非空白字符串，`id` 在任务内唯一。缺少或非法的条目以 `invalid_text_embed_job` 报告失败，`retryable=false`。
+- `purpose` 必填。按 [Qwen 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B#transformers-usage)，`query` 编码 `Instruct: <instruction>\nQuery:<text>`（中间是真实换行）。可选字符串 `instruction` 缺省、为 `null` 或空串时使用 `Given a web search query, retrieve relevant passages that answer the query`。设为 `document` 时编码原文，忽略指令。每条输入含提示词最多保留 8192 个 token，取最后一个有效 token 的隐藏状态。
+- 默认每批 8 条，可用 `--embed-batch-size` 调整。进度阶段为 `embedding`，`chunk` 从 0 到已完成批数，`total_chunks` 为总批数。加载和推理期间后台心跳持续续租。取消或丢失租约后，当前推理返回即停止，丢弃部分结果。
+
+**提交请求**发送到 `POST /api/v1/podcasts/transcription-jobs/embed-42/complete`。下例只展示每个向量的前两个分量。
+
+```json
+{
+  "protocol_version": 1,
+  "job_type": "text_embed",
+  "worker_name": "company-pc",
+  "embedding_model": "Qwen/Qwen3-Embedding-0.6B",
+  "embedding_dim": 1024,
+  "vectors": [
+    {"id": "q-1", "embedding": [0.013, -0.027]},
+    {"id": "seg-9", "embedding": [0.008, 0.031]}
+  ],
+  "metrics": {"elapsed_sec": 0.37, "item_count": 2, "peak_vram_mib": 1650}
+}
+```
+
+`vectors` 与输入逐项同序，原样返回 `id`。每个 `embedding` 是完整的 1024 维 JSON 数字数组，按 float32 做 L2 归一化。服务端可按 `job_id` 和条目 `id` 回填 pgvector 的 `vector(1024)`，只在相同模型与维度内做余弦检索。文本结果不含原文、音频字段或声纹。耗时 `elapsed_sec` 包含按需加载、编码和进度请求，不含上传。`item_count` 为向量条数，`peak_vram_mib` 为任务期间 PyTorch 的 CUDA 峰值分配量（MiB），CPU 与 MPS 为 `null`。
 
 ## 4. WildString Local `segments.json` Compatibility
 

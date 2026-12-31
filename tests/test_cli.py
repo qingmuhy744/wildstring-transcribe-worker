@@ -6,8 +6,10 @@ import json
 import logging
 import math
 import shutil
+import sys
 import warnings
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -42,11 +44,13 @@ def test_cli_parse_job_types() -> None:
         "audiobook",
         "voiceprint_only",
         "lyrics_align",
+        "text_embed",
     )
     assert cli._parse_job_types("auto", no_voiceprint=True) == (
         "transcribe",
         "audiobook",
         "lyrics_align",
+        "text_embed",
     )
     assert cli._parse_job_types("voiceprint_only", no_voiceprint=False) == ("voiceprint_only",)
     with pytest.raises(SystemExit):
@@ -293,11 +297,12 @@ def test_default_worker_only_claims_lyrics_with_dependencies(monkeypatch, instal
 
     def check(config, *args, **kwargs):
         assert config.job_types == (
-            ("transcribe", "audiobook", "voiceprint_only", "lyrics_align")
+            ("transcribe", "audiobook", "voiceprint_only", "lyrics_align", "text_embed")
             if installed
-            else ("transcribe", "audiobook", "voiceprint_only")
+            else ("transcribe", "audiobook", "voiceprint_only", "text_embed")
         )
         assert (kwargs["lyrics_aligner"] is not None) == installed
+        assert kwargs["text_embedder"] is not None
         return 0
 
     monkeypatch.setattr(cli, "run_worker_loop", check)
@@ -462,3 +467,98 @@ def test_worker_selects_audio_workloads(monkeypatch, selection):
         )
         == 0
     )
+
+
+def test_no_torch_worker_keeps_vllm_and_onnx_but_skips_embedding(monkeypatch, caplog):
+    for name in ("torch", "transformers"):
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.delenv("WILDSTRING_NO_VOICEPRINT", raising=False)
+    run = Mock(return_value=0)
+    monkeypatch.setattr(cli, "run_worker_loop", run)
+    args = ["--no-env-file", "worker", "--server", "https://nas.example", "--token", "test"]
+    assert (
+        cli.main(
+            [
+                *args,
+                "--job-types",
+                "auto",
+                "--engine",
+                "moss-vllm",
+                "--vllm-base-url",
+                "http://localhost:8000/v1",
+                "--voiceprint-backend",
+                "campplus-onnx",
+            ]
+        )
+        == 0
+    )
+    config, _, engine, _ = run.call_args.args
+    assert config.job_types == ("transcribe", "audiobook", "voiceprint_only")
+    assert engine.engine_id == "moss-vllm"
+    assert run.call_args.kwargs["voiceprint_extractor"].embedder_id == "campplus-onnx"
+    assert run.call_args.kwargs["text_embedder"] is None
+    assert "Skipping text_embed" in caplog.text
+    with pytest.raises(SystemExit, match="text_embed.*--extra hf"):
+        cli.main([*args, "--job-types", "text_embed"])
+    assert run.call_count == 1
+
+
+def test_embed_worker_cli_only_builds_text_backend(monkeypatch):
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: True)
+    run = Mock(return_value=0)
+    monkeypatch.setattr(cli, "run_worker_loop", run)
+    args = [
+        "--no-env-file",
+        "worker",
+        "--server",
+        "https://nas.example",
+        "--token",
+        "test",
+        "--job-types",
+        "text_embed",
+        "--embed-model",
+        "org/model",
+        "--embed-batch-size",
+    ]
+    with pytest.raises(SystemExit, match="--embed-batch-size"):
+        cli.main([*args, "0"])
+    assert cli.main([*args, "2"]) == 0
+    config, _, engine, _ = run.call_args.args
+    assert config.job_types == ("text_embed",)
+    assert config.embed_batch_size == 2
+    assert engine is None
+    assert run.call_args.kwargs["voiceprint_extractor"] is None
+    assert run.call_args.kwargs["lyrics_aligner"] is None
+    assert run.call_args.kwargs["text_embedder"].model_id == "org/model"
+
+
+def test_embed_text_local_cosine(monkeypatch, capsys):
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: True)
+    embedder = Mock(model_id="org/model")
+    embedder.encode.return_value = np.array([[1, 0], [0.6, 0.8]], dtype=np.float32)
+    monkeypatch.setattr(cli, "TextEmbedder", Mock(return_value=embedder))
+    assert (
+        cli.main(
+            [
+                "--no-env-file",
+                "embed-text",
+                "--query",
+                "小吃",
+                "--document",
+                "肉夹馍",
+                "--instruction",
+                "查美食",
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    query, document = embedder.encode.call_args.args[0]
+    assert (query.purpose, query.text, query.instruction) == ("query", "小吃", "查美食")
+    assert (document.purpose, document.text) == ("document", "肉夹馍")
+    result = json.loads(capsys.readouterr().out)
+    assert result["embedding_dim"] == 2
+    assert result["cosine_similarity"] == pytest.approx(0.6)
+    assert result["elapsed_sec"] >= 0
+    embedder.unload.assert_called_once()
