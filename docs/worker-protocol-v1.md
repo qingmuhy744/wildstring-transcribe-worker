@@ -79,7 +79,7 @@ Request:
     },
     "models_loaded": true,
     "active_job_id": null,
-    "version": "0.1.3",
+    "version": "0.1.4",
     "tuning": {
       "mode": "auto",
       "source": "default",
@@ -175,7 +175,7 @@ Request:
     },
     "models_loaded": true,
     "active_job_id": "job_01J...",
-    "version": "0.1.3",
+    "version": "0.1.4",
     "tuning": {
       "mode": "bounded",
       "source": "env",
@@ -342,6 +342,8 @@ Complete payload sets `job_type = "lyrics_align"` and includes `lyrics_result`:
 ### 3.8 `text_embed` 文本向量
 
 沿用 v1 的鉴权、任务路径、租约和幂等键。普通 `claim` 的 `capabilities` 见 §3.1。服务端按本次 `job_types` 分配任务，只有包含 `text_embed` 时才可派发文本任务。节点启用此能力时同时声明 `text_embed: true`、`embedding_model`（完整仓库 ID）与 `embedding_dim`（整数）。`voiceprint_model` 仍专指声纹。仅处理文本的节点上报 `job_types: ["text_embed"]`、`engines: []` 和 `voiceprint: false`。
+
+WildString v0.13.0 只接受 `Qwen/Qwen3-Embedding-0.6B` 和 1024 维。交互查询最多等待 2.75 秒，超时后服务端会删除查询任务。专用文本节点可设 `--poll-interval 1` 缩短空闲轮询间隔，模型冷启动或排队仍可能导致超时。
 
 **领取响应**可以直接返回下例，也可以包装在 `{"job": ...}` 中。无需音频、`episode_id` 或 `track_id`。
 

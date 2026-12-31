@@ -7,14 +7,14 @@ Cross-platform, stateless podcast transcription and speaker voiceprint worker fo
 - **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v1](docs/worker-protocol-v1.md) submission contract.
 - **Cross-Platform Pure Python + Lightweight NAS Container**: No `.sh` scripts; supports Linux/Windows CUDA (`bfloat16`, 540s chunks), macOS Apple Silicon MPS (`float16`, 270s chunks), remote `vllm` servers, and a standalone lightweight CPU Docker image (`Dockerfile`) for `voiceprint_only` jobs on NAS (~260 MB RAM, zero PyTorch).
 
-## Release v0.1.3
+## Release v0.1.4
 
-Use [Worker v0.1.3](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.3) with WildString v0.9.1-rc.2. The Paseo `worker` and `worker-once` launchers install the lyrics alignment dependencies alongside the full transcription and voiceprint extras. Explicit job filters and library grants still apply. The server and worker speak [Worker Protocol v1](docs/worker-protocol-v1.md). Stop older nodes before an upgrade and restart them once the server is ready.
+Use [Worker v0.1.4](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.4) with WildString v0.13.0. Nodes with the `hf` extra can encode queries and documents in batches using Qwen3. The source archive also includes a standalone [handwriting OCR evaluation script](#offline-handwriting-ocr-evaluation). Explicit job filters and library grants still apply. The server and worker speak [Worker Protocol v1](docs/worker-protocol-v1.md). Stop older nodes before an upgrade and restart them once the server is ready.
 
 For a wheel installation, download the wheel and verify its SHA-256 against the release checksums. In a Python 3.11–3.13 virtual environment, install only the extras needed by this node. For local MOSS, ONNX voiceprints and lyrics alignment together, run:
 
 ```bash
-python -m pip install './wildstring_transcribe_worker-0.1.3-py3-none-any.whl[all,lyrics-align]'
+python -m pip install './wildstring_transcribe_worker-0.1.4-py3-none-any.whl[all,lyrics-align]'
 wildstring-transcribe check
 ```
 
@@ -123,10 +123,12 @@ Use the existing `hf` extra for text-only machines. The `all` extra also include
 uv run --frozen --extra hf wildstring-transcribe embed-text \
   --query "什么是光遗传学？" --document "光遗传学用光控制神经元的活动。" \
   --instruction "查找回答问题的播客片段"
-uv run --frozen --extra hf wildstring-transcribe worker --job-types text_embed --embed-batch-size 8
+uv run --frozen --extra hf wildstring-transcribe worker --job-types text_embed --embed-batch-size 8 --poll-interval 1
 ```
 
-`embed-text` prints JSON with the model ID, dimension, device, dtype, cosine similarity and elapsed seconds including model load. Omit `--instruction` for the default retrieval prompt. Both commands accept `--device`, `--dtype` and `--embed-model`. Use a local copy of [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/tree/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3) for offline use. Local paths report the canonical model ID. An explicit Hugging Face mirror (`org/model`) reports its own ID and must serve compatible 1024-dimensional weights.
+`embed-text` prints JSON with the model ID, dimension, device, dtype, cosine similarity and elapsed seconds including model load. Omit `--instruction` for the default retrieval prompt. Both commands accept `--device`, `--dtype` and `--embed-model`. Use a local copy of [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/tree/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3) for offline use. WildString v0.13.0 requires the canonical model ID and 1024 dimensions. A mirror (`org/model`) reports its own ID. To use mirrored weights, pass their local path to `--embed-model` so the worker reports the canonical ID.
+
+WildString v0.13.0 waits up to 2.75 seconds for an interactive query vector. The example polls every second on an idle text node. The default 30-second interval can miss that window. Cold model loads and other jobs can also delay a query, in which case search falls back to keyword matching.
 
 For [Worker Protocol v1 §3.8](docs/worker-protocol-v1.md#38-text_embed-文本向量), the server should match `capabilities.job_types` containing `text_embed`, `text_embed: true`, `embedding_model` and `embedding_dim`. Return `job_id`, `job_type: "text_embed"`, `lease_sec` and `items: [{id, text, purpose, instruction?}]`. Queries receive an instruction and documents are encoded verbatim. The worker posts `protocol_version: 1`, `job_type`, `worker_name`, the same model and dimension, ordered `vectors: [{id, embedding}]` and `metrics` (`elapsed_sec`, `item_count`, `peak_vram_mib`). The server can store these L2-normalized float32 vectors in pgvector. No audio download is involved.
 

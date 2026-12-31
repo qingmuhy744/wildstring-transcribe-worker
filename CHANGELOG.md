@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Add batched `text_embed` capability to Worker Protocol v1 using `Qwen/Qwen3-Embedding-0.6B` (1024-dim L2-normalized float32 embeddings, optional query instruction, chunked batching with lease renewal, cancellation, and idle unload; reuses existing `hf` extra with no `uv.lock` changes).
+## [0.1.4] - 2027-01-01
+
+- Add batched `text_embed` capability to Worker Protocol v1 using `Qwen/Qwen3-Embedding-0.6B` (1024-dim L2-normalized float32 embeddings, optional query instruction, chunked batching with lease renewal, cancellation, and idle unload; reuses the existing `hf` extra).
 - Add offline handwriting recognition evaluation script `scripts/eval_handwriting_ocr.py` comparing local `PP-OCRv5_mobile_rec` (or injected backends / `--dry-run`) against a stored baseline without modifying Worker base dependencies.
 
 ## [0.1.3] - 2026-12-19
