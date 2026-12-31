@@ -3,6 +3,7 @@
 import json
 import sys
 import threading
+from queue import Queue
 from unittest.mock import Mock
 
 import httpx
@@ -21,7 +22,7 @@ JOB = {
     "lease_sec": 600,
     "items": [
         {"id": "q", "text": "甜点", "purpose": "query", "instruction": "搜索菜谱"},
-        {"id": "d2", "text": " 蛋糕 ", "purpose": "document"},
+        {"id": "d2🍰", "text": " 蛋糕\x00e\u0301\n", "purpose": "document"},
         {"id": "d1", "text": "面包", "purpose": "document"},
     ],
 }
@@ -33,10 +34,11 @@ def client_with(handler):
         "test",
         "pc",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_sleep_fn=lambda _: None,
     )
 
 
-def test_text_embed_claim_batches_completion_and_idle_unload():
+def test_text_embed_claim_batches_idempotent_completion_and_idle_unload():
     requests = []
     stop = threading.Event()
     embedder = Mock(model_id=MODEL, embedding_dim=1024)
@@ -52,6 +54,8 @@ def test_text_embed_claim_batches_completion_and_idle_unload():
                 if len(requests) == 1
                 else httpx.Response(204)
             )
+        if action == "complete" and requests[-2][0] != "complete":
+            raise httpx.ReadTimeout("completion response lost")
         return httpx.Response(200, json={"ok": True})
 
     def idle(_seconds):
@@ -67,6 +71,7 @@ def test_text_embed_claim_batches_completion_and_idle_unload():
         "progress",
         "progress",
         "progress",
+        "complete",
         "complete",
         "claim",
     ]
@@ -84,12 +89,14 @@ def test_text_embed_claim_batches_completion_and_idle_unload():
     assert [call.args[0] for call in embedder.encode.call_args_list] == [
         [
             TextEmbedItem("q", "甜点", "query", "搜索菜谱"),
-            TextEmbedItem("d2", " 蛋糕 ", "document"),
+            TextEmbedItem("d2🍰", " 蛋糕\x00e\u0301\n", "document"),
         ],
         [TextEmbedItem("d1", "面包", "document")],
     ]
     _, result, headers = requests[4]
-    assert headers["idempotency-key"] == "job-1:complete:pc"
+    _, retried, retry_headers = requests[5]
+    assert headers["idempotency-key"] == retry_headers["idempotency-key"] == "job-1:complete:pc"
+    assert retried == result
     metrics = result.pop("metrics")
     assert metrics["elapsed_sec"] >= 0
     assert metrics["item_count"] == 3 and metrics["peak_vram_mib"] is None
@@ -110,7 +117,8 @@ def test_heartbeat_renews_during_inference_and_metrics_use_selected_cuda_device(
     cuda = Mock()
     cuda.max_memory_allocated.return_value = 1536 * 1024**2
     monkeypatch.setitem(sys.modules, "torch", Mock(cuda=cuda))
-    heartbeat = threading.Event()
+    renewed_twice = threading.Event()
+    renewals = []
     completed = []
 
     def handler(request):
@@ -123,11 +131,13 @@ def test_heartbeat_renews_during_inference_and_metrics_use_selected_cuda_device(
             threading.current_thread() is not threading.main_thread()
             and body["stage"] == "embedding"
         ):
-            heartbeat.set()
+            renewals.append((body["chunk"], body["total_chunks"]))
+            if len(renewals) == 2:
+                renewed_twice.set()
         return httpx.Response(200)
 
     def encode(batch):
-        assert heartbeat.wait(timeout=5)
+        assert renewed_twice.wait(timeout=5)
         return np.eye(len(batch), 1024, dtype=np.float32)
 
     cfg = WorkerConfig(
@@ -141,9 +151,48 @@ def test_heartbeat_renews_during_inference_and_metrics_use_selected_cuda_device(
     embedder = Mock(model_id=MODEL, embedding_dim=1024, encode=encode)
     runtime = WorkerRuntime("cuda:1", "bfloat16", 540, "cuda")
     run_worker_loop(cfg, client_with(handler), None, runtime, text_embedder=embedder)
+    assert renewals[:2] == [(0, 1), (0, 1)]
     cuda.reset_peak_memory_stats.assert_called_once_with("cuda:1")
     cuda.max_memory_allocated.assert_called_once_with("cuda:1")
     assert completed[0]["metrics"]["peak_vram_mib"] == 1536
+
+
+def test_heartbeat_revocation_during_encode_discards_batch_and_unloads_before_next_claim():
+    stop = threading.Event()
+    encoding = threading.Event()
+    revoked = Queue()
+    actions = []
+
+    def handler(request):
+        action = request.url.path.split("/")[-1]
+        actions.append(action)
+        if action == "claim":
+            if len(actions) == 1:
+                return httpx.Response(200, json=JOB)
+            stop.set()
+            return httpx.Response(204)
+        if action == "progress" and encoding.is_set():
+            revoked.put(threading.current_thread())
+            return httpx.Response(409)
+        return httpx.Response(200)
+
+    def encode(batch):
+        encoding.set()
+        # Wait until the heartbeat has processed the response and signalled cancellation.
+        heartbeat = revoked.get(timeout=5)
+        heartbeat.join(timeout=5)
+        assert not heartbeat.is_alive()
+        return np.eye(len(batch), 1024, dtype=np.float32)
+
+    cfg = WorkerConfig(
+        "https://nas.example", "test", "pc", lease_heartbeat_sec=1, embed_batch_size=2
+    )
+    embedder = Mock(model_id=MODEL, embedding_dim=1024)
+    embedder.encode.side_effect = encode
+    embedder.unload.side_effect = lambda: actions.append("unload")
+    run_worker_loop(cfg, client_with(handler), None, CPU, text_embedder=embedder, stop_event=stop)
+    embedder.encode.assert_called_once()
+    assert actions[:5] == ["claim", "progress", "progress", "unload", "claim"]
 
 
 @pytest.mark.parametrize("status", [200, 409])
@@ -178,7 +227,10 @@ def test_cancel_after_first_batch_never_completes_or_fails(status):
             [JOB["items"][0] | change]
             for change in (
                 {"id": ""},
-                {"text": " "},
+                {"text": ""},
+                {"text": " \t\n\u3000"},
+                {"text": None},
+                {"text": 42},
                 {"purpose": "unknown"},
                 {"instruction": 3},
             )
