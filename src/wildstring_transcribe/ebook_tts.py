@@ -73,9 +73,11 @@ class TtsAudioOutput:
 class EbookTtsBackend(Protocol):
     tts_model_id: str
 
-    def synthesize(self, text: str, voice_id: str) -> TtsAudioOutput: ...
+    def synthesize(self, text: str, voice_id: str) -> TtsAudioOutput:
+        raise NotImplementedError
 
-    def unload(self) -> None: ...
+    def unload(self) -> None:
+        raise NotImplementedError
 
 
 _SENTENCE = re.compile(r"""(?:[。！？!?；;\n]+|\.(?=\s|["'”’]))["'”’」』）)]*""")
