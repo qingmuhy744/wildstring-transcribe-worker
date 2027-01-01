@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,13 @@ from wildstring_transcribe.schemas import JobCancelledError
 
 DEFAULT_TTS_MODEL = "Zyphra/ZONOS3-Mini"
 _HF_REVISION = "8843977b1f3340c2bd8d7082692809ad5189e33c"
+_MODELSCOPE_REVISION = "f2777cbb7080fccecd0dc9a926e690a4003f814e"
+_DEFAULT_GGUF_SHA256 = {
+    "backbone-ptq.gguf": "66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec",
+    "zac-keep2.gguf": "834e5b70b88294afc3c702a478487e0664dcc6b574c16fc6167d72444aabeafd",
+}
+DEFAULT_SUBPROCESS_TIMEOUT_SEC = 120.0
+DEFAULT_SYNTHESIS_TIMEOUT_SEC = 300.0
 _BACKBONE = "backbone-ptq.gguf"
 _DECODER = "zac-keep2.gguf"
 _SAMPLE_RATE = 44100
@@ -44,6 +53,10 @@ VOICE_PRESETS = {
 
 class EbookAudioTooLarge(ValueError):
     """The server rejects audio larger than 16 MiB after Base64 decoding."""
+
+
+class EbookTtsTimeoutError(TimeoutError):
+    """ZONOS3 subprocess or paragraph synthesis timed out."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,10 +125,16 @@ class Zonos3Backend:
         cli: str = "zonos3-cli",
         model_path: str | None = None,
         device: str = "auto",
+        timeout_sec: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+        expected_sha256: dict[str, str] | None = None,
     ):
+        if timeout_sec <= 0:
+            raise ValueError("ZONOS3 timeout must be positive")
         self.tts_model_id = model
         self.cli = cli
+        self.timeout_sec = float(timeout_sec)
         self.cancel_event: Event | None = None
+        self._expected_sha256: dict[str, str] = {}
         if device not in ("auto", "cpu", "gpu", "cuda", "cuda:0", "mps"):
             raise ValueError("ZONOS3 device must be auto, cpu or gpu")
         self.device_args = [] if device == "auto" else ["--cpu" if device == "cpu" else "--gpu"]
@@ -134,10 +153,15 @@ class Zonos3Backend:
                 )
             self.directory = default_cache_dir() / "zonos3" / hub / repo / "gguf"
             if hub == "modelscope":
-                self.base_url = f"https://modelscope.cn/models/{repo}/resolve/master/gguf"
+                revision = _MODELSCOPE_REVISION if repo == DEFAULT_TTS_MODEL else "master"
+                self.base_url = f"https://modelscope.cn/models/{repo}/resolve/{revision}/gguf"
             else:
                 revision = _HF_REVISION if repo == DEFAULT_TTS_MODEL else "main"
                 self.base_url = f"https://huggingface.co/{repo}/resolve/{revision}/gguf"
+            if expected_sha256 is not None:
+                self._expected_sha256 = dict(expected_sha256)
+            elif repo == DEFAULT_TTS_MODEL:
+                self._expected_sha256 = dict(_DEFAULT_GGUF_SHA256)
 
     def _check_cancelled(self) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
@@ -157,13 +181,17 @@ class Zonos3Backend:
                 "GET", f"{self.base_url}/{name}", follow_redirects=True, timeout=120
             ) as response:
                 response.raise_for_status()
+                digest = hashlib.sha256()
                 with part.open("wb") as out:
                     for chunk in response.iter_bytes(1024 * 1024):
                         self._check_cancelled()
+                        digest.update(chunk)
                         out.write(chunk)
             with part.open("rb") as downloaded:
                 if downloaded.read(4) != (b"GGUF" if name.endswith(".gguf") else b"\x93NUM"):
                     raise ValueError(f"Invalid ZONOS3 download: {name}")
+            if (expected := self._expected_sha256.get(name)) and digest.hexdigest() != expected:
+                raise ValueError(f"ZONOS3 checksum mismatch: {name}")
             part.replace(path)
         finally:
             part.unlink(missing_ok=True)
@@ -183,22 +211,47 @@ class Zonos3Backend:
         # GenerateRequest takes the complete .npy file, including its 128-byte header.
         return base64.b64encode(data).decode("ascii")
 
-    def _run(self, command: list[str]) -> int:
+    def _run(self, command: list[str], *, timeout_sec: float | None = None) -> int:
         self._check_cancelled()
+        limit = self.timeout_sec if timeout_sec is None else timeout_sec
+        if limit <= 0:
+            raise EbookTtsTimeoutError("ZONOS3 command timed out")
+        deadline = time.monotonic() + limit
         with subprocess.Popen(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         ) as proc:
             if self.cancel_event is None:
-                return proc.wait()
-            while proc.poll() is None:
-                if self.cancel_event.wait(0.1):
+                try:
+                    return proc.wait(timeout=limit)
+                except subprocess.TimeoutExpired as exc:
                     proc.kill()
+                    proc.wait()
+                    raise EbookTtsTimeoutError("ZONOS3 command timed out") from exc
+            while proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait()
+                    raise EbookTtsTimeoutError("ZONOS3 command timed out")
+                if self.cancel_event.wait(min(0.1, remaining)):
+                    proc.kill()
+                    proc.wait()
                     raise JobCancelledError("Ebook narration cancelled")
             return proc.returncode
 
     def synthesize(self, text: str, voice_id: str) -> TtsAudioOutput:
         self._check_cancelled()
         speaker = self._speaker(voice_id)
+        synth_deadline = time.monotonic() + max(
+            self.timeout_sec * 2.5, DEFAULT_SYNTHESIS_TIMEOUT_SEC
+        )
+
+        def run_budgeted(cmd: list[str]) -> int:
+            remaining = synth_deadline - time.monotonic()
+            if remaining <= 0:
+                raise EbookTtsTimeoutError("ZONOS3 paragraph synthesis timed out")
+            return self._run(cmd, timeout_sec=min(self.timeout_sec, remaining))
+
         command = [self.cli, str(self._asset(_BACKBONE)), *self.device_args]
         options = ["--zac", str(self._asset(_DECODER)), "--max", "1500", "--seed", "1"]
         with tempfile.TemporaryDirectory(prefix="zonos3-") as workdir:
@@ -221,9 +274,9 @@ class Zonos3Backend:
                         "condition_values": {"speaking_rate": 14, "loudness": -18, "fmax": 18000},
                     }
                     request.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-                    if self._run(prepare):
+                    if run_budgeted(prepare):
                         raise RuntimeError("ZONOS3 prompt generation failed")
-                    if self._run(render):
+                    if run_budgeted(render):
                         raise RuntimeError("ZONOS3 speech generation failed")
                     samples, rate = sf.read(part, dtype="float32")
                     part.unlink()
@@ -243,7 +296,7 @@ class Zonos3Backend:
             if ffmpeg:
                 opus = root / "audio.opus"
                 encode = ["-c:a", "libopus", "-b:a", "48k", "-f", "ogg", str(opus)]
-                if not self._run([ffmpeg, "-nostdin", "-v", "error", "-i", str(wav), *encode]):
+                if not run_budgeted([ffmpeg, "-nostdin", "-v", "error", "-i", str(wav), *encode]):
                     audio = opus
             with audio.open("rb") as stream:
                 return TtsAudioOutput(audio.suffix[1:], duration_ms, stream.read(_AUDIO_LIMIT + 1))

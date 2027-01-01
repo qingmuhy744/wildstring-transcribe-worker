@@ -26,7 +26,11 @@ import httpx
 from wildstring_transcribe import PROTOCOL_VERSION
 from wildstring_transcribe.chunking import normalize_to_wav16k, probe_duration
 from wildstring_transcribe.ebook_translate import EbookTranslationTooLong, EbookTranslatorBackend
-from wildstring_transcribe.ebook_tts import EbookAudioTooLarge, EbookTtsBackend
+from wildstring_transcribe.ebook_tts import (
+    EbookAudioTooLarge,
+    EbookTtsBackend,
+    EbookTtsTimeoutError,
+)
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
 from wildstring_transcribe.lyrics_align import (
     LyricsAlignerBackend,
@@ -101,6 +105,26 @@ class WorkerProtocolUpgradeError(RuntimeError):
     """Raised when the server returns HTTP 426 Upgrade Required for protocol mismatch."""
 
 
+class WorkerUnsupportedJobTypesError(RuntimeError):
+    """Raised when an older server rejects claimed capabilities with invalid_worker_job_types."""
+
+
+def _is_invalid_worker_job_types(resp: Any) -> bool:
+    if resp.status_code != 422:
+        return False
+    try:
+        code = resp.json()
+    except ValueError:
+        return "invalid_worker_job_types" in (resp.text or "")
+    if isinstance(code, dict):
+        code = code.get("code") or code.get("error_code") or code.get("error") or code.get("detail")
+        if isinstance(code, dict):
+            code = code.get("code")
+    if isinstance(code, str):
+        return code == "invalid_worker_job_types"
+    return "invalid_worker_job_types" in (resp.text or "")
+
+
 def _check_worker_auth(resp: Any) -> None:
     """Only explicit worker credential errors are fatal outside /claim."""
     if resp.status_code < 400:
@@ -141,6 +165,8 @@ def _classify_job_error(exc: Exception) -> tuple[str, bool]:
         return "upload_failed", False
     if isinstance(exc, EbookTranslationTooLong):
         return "invalid_ebook_translate_job", False
+    if isinstance(exc, EbookTtsTimeoutError):
+        return "worker_internal_error", False
     if isinstance(exc, httpx.TransportError):
         return "network_error", True
     if isinstance(exc, subprocess.CalledProcessError):
@@ -453,6 +479,10 @@ class WildStringWorkerClient:
         _check_worker_auth(resp)
         if resp.status_code == 204:
             return None
+        if _is_invalid_worker_job_types(resp):
+            raise WorkerUnsupportedJobTypesError(
+                f"Server rejected job types with HTTP 422 invalid_worker_job_types: {resp.text}"
+            )
         if resp.status_code >= 400:
             raise RuntimeError(f"Claim failed with HTTP {resp.status_code}: {resp.text}")
 
@@ -2143,6 +2173,44 @@ def run_worker_loop(
                     consecutive_claim_errors = 0
                 except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
+                except WorkerUnsupportedJobTypesError as exc:
+                    dropped: list[str] = []
+                    ebook_present = [jt for jt in effective_job_types if jt in EBOOK_JOB_TYPES]
+                    if ebook_present:
+                        dropped = ebook_present
+                        effective_job_types = [
+                            jt for jt in effective_job_types if jt not in EBOOK_JOB_TYPES
+                        ]
+                        for cap_key in (
+                            "ebook_tts",
+                            "tts_model",
+                            "ebook_translate",
+                            "translation_model",
+                        ):
+                            capabilities.pop(cap_key, None)
+                    elif "text_embed" in effective_job_types:
+                        dropped = ["text_embed"]
+                        effective_job_types = [
+                            jt for jt in effective_job_types if jt != "text_embed"
+                        ]
+                        for cap_key in ("text_embed", "embedding_model", "embedding_dim"):
+                            capabilities.pop(cap_key, None)
+                    if dropped and effective_job_types:
+                        capabilities["job_types"] = list(effective_job_types)
+                        if prefetcher is not None:
+                            prefetcher.update_capabilities(capabilities)
+                        consecutive_claim_errors = 0
+                        LOGGER.warning(
+                            "Server rejected job types (%s); dropping %s and continuing with %s",
+                            exc,
+                            ",".join(dropped),
+                            ",".join(effective_job_types),
+                        )
+                        continue
+                    raise WorkerProtocolUpgradeError(
+                        "Server does not support any configured job types "
+                        f"({','.join(effective_job_types)}): {exc}"
+                    ) from exc
                 except Exception as exc:
                     consecutive_claim_errors += 1
                     tracker.mark_claim_error(str(exc), consecutive_claim_errors)

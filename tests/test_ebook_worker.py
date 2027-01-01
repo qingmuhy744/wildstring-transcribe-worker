@@ -11,13 +11,19 @@ import pytest
 
 from wildstring_transcribe import cli, worker
 from wildstring_transcribe.ebook_translate import DEFAULT_TRANSLATION_MODEL, EbookTranslationTooLong
-from wildstring_transcribe.ebook_tts import DEFAULT_TTS_MODEL, EbookAudioTooLarge, TtsAudioOutput
+from wildstring_transcribe.ebook_tts import (
+    DEFAULT_TTS_MODEL,
+    EbookAudioTooLarge,
+    EbookTtsTimeoutError,
+    TtsAudioOutput,
+)
 from wildstring_transcribe.runtime import WorkerRuntime
 from wildstring_transcribe.schemas import EBOOK_JOB_TYPES, ClaimedJob
 from wildstring_transcribe.worker import (
     WildStringWorkerClient,
     WorkerAuthError,
     WorkerConfig,
+    WorkerProtocolUpgradeError,
     run_worker_loop,
 )
 
@@ -471,3 +477,97 @@ def test_model_family_switch_and_idle_release(monkeypatch, backends):
         "unload moss",
         "ebook_translate",
     ]
+
+
+def test_422_invalid_job_types_drops_ebook_then_text_embed(monkeypatch, backends):
+    claims = []
+    sleeps = []
+    stop = threading.Event()
+    engine = Mock(spec=worker.TranscriptionEngine, engine_id="moss-hf", model_name="moss")
+    embedder = Mock(model_id="qwen", embedding_dim=1024)
+
+    def handler(request):
+        caps = json.loads(request.content)["capabilities"]
+        claims.append(caps)
+        if any(t in EBOOK_JOB_TYPES for t in caps["job_types"]):
+            return httpx.Response(422, json={"detail": "invalid_worker_job_types"})
+        stop.set()
+        return httpx.Response(204)
+
+    cfg = WorkerConfig(SERVER, "test", "pc", job_types=("transcribe", *EBOOK_JOB_TYPES))
+    assert (
+        run_worker_loop(
+            cfg,
+            client_with(handler),
+            engine,
+            CPU,
+            **backends,
+            stop_event=stop,
+            sleep_fn=sleeps.append,
+        )
+        == 0
+    )
+    assert sleeps == []
+    assert len(claims) == 2
+    assert set(EBOOK_JOB_TYPES).issubset(claims[0]["job_types"])
+    assert claims[1]["job_types"] == ["transcribe"]
+    for removed in ("ebook_tts", "tts_model", "ebook_translate", "translation_model"):
+        assert removed not in claims[1]
+
+    # v0.12.4 compatibility: mixed transcribe + text_embed drops text_embed.
+    embed_claims = []
+    stop2 = threading.Event()
+
+    def embed_handler(request):
+        caps = json.loads(request.content)["capabilities"]
+        embed_claims.append(caps)
+        if "text_embed" in caps["job_types"]:
+            return httpx.Response(422, json={"detail": "invalid_worker_job_types"})
+        stop2.set()
+        return httpx.Response(204)
+
+    cfg2 = WorkerConfig(SERVER, "test", "pc", job_types=("transcribe", "text_embed"))
+    assert (
+        run_worker_loop(
+            cfg2,
+            client_with(embed_handler),
+            engine,
+            CPU,
+            text_embedder=embedder,
+            stop_event=stop2,
+            sleep_fn=sleeps.append,
+        )
+        == 0
+    )
+    assert sleeps == []
+    assert embed_claims[1]["job_types"] == ["transcribe"]
+    for removed in ("text_embed", "embedding_model", "embedding_dim"):
+        assert removed not in embed_claims[1]
+
+
+def test_422_invalid_job_types_ebook_only_fails_fast(backends):
+    def handler(request):
+        return httpx.Response(422, json={"detail": "invalid_worker_job_types"})
+
+    cfg = WorkerConfig(SERVER, "test", "pc", job_types=("ebook_tts",))
+    with pytest.raises(WorkerProtocolUpgradeError):
+        run_worker_loop(cfg, client_with(handler), None, CPU, **backends)
+
+
+def test_tts_timeout_fails_non_retryable_without_text_leak(backends, caplog):
+    failures = []
+
+    def handler(request):
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(200, json=TTS)
+        if request.url.path.endswith("/fail"):
+            failures.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    backends["ebook_tts"].synthesize.side_effect = EbookTtsTimeoutError(TTS["text"])
+    cfg = WorkerConfig(SERVER, "test", "pc", job_types=("ebook_tts",), once=True)
+    run_worker_loop(cfg, client_with(handler), None, CPU, **backends)
+    assert len(failures) == 1
+    assert failures[0]["error_code"] == "worker_internal_error"
+    assert failures[0]["retryable"] is False
+    assert TTS["text"] not in caplog.text + str(failures)
