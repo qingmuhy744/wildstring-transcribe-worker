@@ -33,9 +33,11 @@ class EbookTranslationTooLong(ValueError):
 class EbookTranslatorBackend(Protocol):
     translation_model_id: str
 
-    def translate(self, text: str, target_lang: str) -> str: ...
+    def translate(self, text: str, target_lang: str) -> str:
+        raise NotImplementedError
 
-    def unload(self) -> None: ...
+    def unload(self) -> None:
+        raise NotImplementedError
 
 
 _THOUGHT = re.compile(r"<(think|thinking|analysis|reasoning)\b[^>]*>.*?</\1\s*>", re.I | re.S)
