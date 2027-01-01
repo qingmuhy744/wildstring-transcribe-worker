@@ -8,6 +8,15 @@ from typing import Any, Literal
 
 from wildstring_transcribe import EMBEDDING_MODEL_ID, PROTOCOL_VERSION
 
+EBOOK_JOB_TYPES = ("ebook_tts", "ebook_translate")
+
+
+def ebook_model_id(value: object) -> str:
+    model = value.strip() if isinstance(value, str) else ""
+    if not model or "\x00" in model or len(model.encode("utf-8")) > 256:
+        raise ValueError("Expected a model ID of 1–256 UTF-8 bytes without NUL")
+    return model
+
 
 @dataclass(slots=True)
 class ChunkSpec:
@@ -405,6 +414,27 @@ class TextEmbedPayload:
 
 
 @dataclass(slots=True)
+class EbookPayload:
+    job_type: str
+    worker_name: str
+    result: dict[str, str | int]
+    elapsed_sec: float
+    peak_vram_mib: int | None
+
+    def to_worker_dict(self) -> dict[str, Any]:
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "job_type": self.job_type,
+            "worker_name": self.worker_name,
+            **self.result,
+            "metrics": {
+                "elapsed_sec": round(self.elapsed_sec, 6),
+                "peak_vram_mib": self.peak_vram_mib,
+            },
+        }
+
+
+@dataclass(slots=True)
 class ClaimedJob:
     """Job leased from a WildString server."""
 
@@ -433,6 +463,11 @@ class ClaimedJob:
     track_title: str | None = None
     track_artists: list[str] = field(default_factory=list)
     items: list[TextEmbedItem] = field(default_factory=list)
+    text: str = ""
+    voice_id: str = ""
+    tts_model: str = ""
+    target_lang: str = ""
+    translation_model: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClaimedJob:
@@ -440,6 +475,38 @@ class ClaimedJob:
         if not raw_job_id:
             raise ValueError("Claimed job payload missing 'job_id'")
         job_type = str(data.get("job_type") or "transcribe").strip().lower()
+        if job_type in EBOOK_JOB_TYPES:
+            text, lease = data.get("text"), data.get("lease_sec")
+            if not isinstance(text, str) or not text.strip() or "\x00" in text:
+                raise ValueError(f"{job_type} requires non-empty paragraph text")
+            if type(lease) is not int or lease <= 0:
+                raise ValueError(f"{job_type} requires a positive lease_sec")
+            job = cls(
+                job_id=str(raw_job_id),
+                job_type=job_type,
+                lease_sec=lease,
+                text=text,
+                episode_id="",
+                source_audio_url=None,
+                nas_audio_url=None,
+                audio_fetch_mode="none",
+                extract_voiceprints=False,
+            )
+            if job_type == "ebook_tts":
+                from wildstring_transcribe.ebook_tts import VOICE_PRESETS
+
+                voice = data.get("voice_id")
+                if not isinstance(voice, str) or voice not in VOICE_PRESETS:
+                    raise ValueError("Invalid ebook_tts voice_id")
+                job.voice_id = voice
+                job.tts_model = ebook_model_id(data.get("tts_model"))
+            else:
+                target = data.get("target_lang")
+                if target not in ("zh-CN", "en"):
+                    raise ValueError("Invalid ebook_translate target_lang")
+                job.target_lang = target
+                job.translation_model = ebook_model_id(data.get("translation_model"))
+            return job
         if job_type not in {"transcribe", "voiceprint_only", "lyrics_align", "text_embed"}:
             raise ValueError(f"Unsupported job_type: {job_type!r}")
         raw_track_id = data.get("track_id")

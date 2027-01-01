@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import logging
@@ -20,8 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from wildstring_transcribe import PROTOCOL_VERSION
 from wildstring_transcribe.chunking import normalize_to_wav16k, probe_duration
+from wildstring_transcribe.ebook_translate import EbookTranslationTooLong, EbookTranslatorBackend
+from wildstring_transcribe.ebook_tts import EbookAudioTooLarge, EbookTtsBackend
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
 from wildstring_transcribe.lyrics_align import (
     LyricsAlignerBackend,
@@ -36,9 +41,11 @@ from wildstring_transcribe.pipeline import (
 )
 from wildstring_transcribe.runtime import WorkerRuntime, get_peak_vram_mib, reset_peak_vram
 from wildstring_transcribe.schemas import (
+    EBOOK_JOB_TYPES,
     AudioTruncatedError,
     ClaimedJob,
     CompletePayload,
+    EbookPayload,
     JobCancelledError,
     PipelineMetrics,
     TextEmbedPayload,
@@ -63,6 +70,8 @@ from wildstring_transcribe.voiceprint import VoiceprintBackend
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_JOB_TYPES = ("transcribe", "audiobook", "voiceprint_only", "lyrics_align", "text_embed")
+SUPPORTED_JOB_TYPES = DEFAULT_JOB_TYPES + EBOOK_JOB_TYPES
+TEXT_JOB_TYPES = ("text_embed", *EBOOK_JOB_TYPES)
 DEFAULT_EMBED_BATCH_SIZE = 8
 ASR_JOB_TYPES = {"transcribe", "audiobook"}
 MAX_AUDIO_BYTES = 1024 * 1024 * 1024
@@ -92,6 +101,22 @@ class WorkerProtocolUpgradeError(RuntimeError):
     """Raised when the server returns HTTP 426 Upgrade Required for protocol mismatch."""
 
 
+def _check_worker_auth(resp: Any) -> None:
+    """Only explicit worker credential errors are fatal outside /claim."""
+    if resp.status_code < 400:
+        return
+    try:
+        code = resp.json()
+    except ValueError:
+        code = resp.text.strip()
+    if isinstance(code, dict):
+        code = code.get("code") or code.get("error_code") or code.get("error") or code.get("detail")
+        if isinstance(code, dict):
+            code = code.get("code")
+    if code in ("invalid_worker_token", "worker_auth_required"):
+        raise WorkerAuthError(f"Worker authentication failed ({code})")
+
+
 class WorkerJobError(RuntimeError):
     """Structured job execution error carrying a protocol error_code and retryability."""
 
@@ -112,6 +137,12 @@ def _classify_job_error(exc: Exception) -> tuple[str, bool]:
         return exc.error_code, exc.retryable
     if isinstance(exc, AudioTruncatedError):
         return "audio_decode_failed", True
+    if isinstance(exc, EbookAudioTooLarge):
+        return "upload_failed", False
+    if isinstance(exc, EbookTranslationTooLong):
+        return "invalid_ebook_translate_job", False
+    if isinstance(exc, httpx.TransportError):
+        return "network_error", True
     if isinstance(exc, subprocess.CalledProcessError):
         return "audio_decode_failed", False
     msg = str(exc).lower()
@@ -270,9 +301,6 @@ class WildStringWorkerClient:
         client: Any = None,
         cdn_client: Any = None,
     ):
-        import httpx
-
-        self._httpx = httpx
         self.server_url = server_url.rstrip("/")
         self.token = token
         self.worker_name = worker_name
@@ -280,7 +308,7 @@ class WildStringWorkerClient:
         self.download_timeout = float(download_timeout)
         self.max_audio_bytes = int(max_audio_bytes)
         self.retry_max_attempts = max(1, int(retry_max_attempts))
-        self._retry_sleep = retry_sleep_fn if retry_sleep_fn is not None else time.sleep
+        self._retry_sleep = retry_sleep_fn
         self._duration_probe = duration_probe
         self._resolve_public_dns = (
             (client is None and cdn_client is None)
@@ -311,6 +339,8 @@ class WildStringWorkerClient:
             "X-WildString-Worker-Protocol": str(PROTOCOL_VERSION),
         }
         if idempotency_key:
+            if not idempotency_key.isascii():
+                idempotency_key = urllib.parse.quote(idempotency_key, safe=":")
             headers["Idempotency-Key"] = idempotency_key
         return headers
 
@@ -331,10 +361,13 @@ class WildStringWorkerClient:
         payload: dict[str, Any],
         timeout: float,
         idempotency_key: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Any:
         headers = self._auth_headers(idempotency_key=idempotency_key)
-        last_exc: Exception | None = None
+        sleep = self._retry_sleep or (cancel_event.wait if cancel_event else time.sleep)
         for attempt in range(self.retry_max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Job cancelled before upload")
             try:
                 resp = self._nas_client.post(
                     url,
@@ -342,8 +375,7 @@ class WildStringWorkerClient:
                     headers=headers,
                     timeout=timeout,
                 )
-            except (self._httpx.TransportError, self._httpx.TimeoutException) as exc:
-                last_exc = exc
+            except httpx.TransportError as exc:
                 if attempt + 1 >= self.retry_max_attempts:
                     raise
                 delay = self._retry_delay_sec(None, attempt)
@@ -353,9 +385,10 @@ class WildStringWorkerClient:
                     exc,
                     delay,
                 )
-                self._retry_sleep(delay)
+                sleep(delay)
                 continue
 
+            _check_worker_auth(resp)
             if resp.status_code in _RETRYABLE_HTTP_STATUS and attempt + 1 < self.retry_max_attempts:
                 delay = self._retry_delay_sec(resp, attempt)
                 LOGGER.warning(
@@ -364,11 +397,9 @@ class WildStringWorkerClient:
                     url,
                     delay,
                 )
-                self._retry_sleep(delay)
+                sleep(delay)
                 continue
             return resp
-        if last_exc is not None:
-            raise last_exc
         raise RuntimeError(f"Exhausted retries posting to {url}")
 
     def _api_url(self, path: str) -> str:
@@ -381,6 +412,22 @@ class WildStringWorkerClient:
         telemetry: dict[str, Any] | None = None,
         wait_sec: int = 0,
     ) -> ClaimedJob | None:
+        if any(capabilities.get(k) for k in ("priority_only", "prefetch_only", "before_prefetch")):
+            # Temporary claims must never advertise resident text capabilities.
+            capabilities = capabilities.copy()
+            for key in (
+                *EBOOK_JOB_TYPES,
+                "tts_model",
+                "translation_model",
+                "text_embed",
+                "embedding_model",
+                "embedding_dim",
+            ):
+                capabilities.pop(key, None)
+            allowed = ASR_JOB_TYPES if capabilities.get("prefetch_only") else {"lyrics_align"}
+            capabilities["job_types"] = [k for k in capabilities["job_types"] if k in allowed]
+            if not capabilities["job_types"]:
+                return None
         body: dict[str, Any] = {
             "worker_name": self.worker_name,
             "protocol_version": PROTOCOL_VERSION,
@@ -403,6 +450,7 @@ class WildStringWorkerClient:
             )
         if resp.status_code in (401, 403):
             raise WorkerAuthError(f"Worker authentication failed (HTTP {resp.status_code})")
+        _check_worker_auth(resp)
         if resp.status_code == 204:
             return None
         if resp.status_code >= 400:
@@ -422,14 +470,18 @@ class WildStringWorkerClient:
         else:
             return None
         try:
-            return ClaimedJob.from_dict(raw_job)
+            job = ClaimedJob.from_dict(raw_job)
+            if job.job_type in EBOOK_JOB_TYPES:
+                field = "tts_model" if job.job_type == "ebook_tts" else "translation_model"
+                if getattr(job, field) != capabilities.get(field):
+                    raise ValueError(f"Unexpected {field} for this worker")
+            return job
         except ValueError as exc:
             job_id = raw_job.get("job_id") or raw_job.get("id")
-            if raw_job.get("job_type") != "text_embed" or not job_id:
+            kind = raw_job.get("job_type")
+            if kind not in TEXT_JOB_TYPES or not job_id:
                 raise
-            self.fail_job(
-                str(job_id), str(exc), error_code="invalid_text_embed_job", retryable=False
-            )
+            self.fail_job(str(job_id), str(exc), error_code=f"invalid_{kind}_job", retryable=False)
             return None
 
     def download_audio(self, job: ClaimedJob, dest_dir: Path) -> Path:
@@ -511,7 +563,7 @@ class WildStringWorkerClient:
                         retryable=True,
                     )
                 return result
-            except (WorkerAuthError, WorkerProtocolUpgradeError):
+            except (WorkerAuthError, WorkerProtocolUpgradeError, JobCancelledError):
                 raise
             except Exception as exc:
                 nas_error = exc
@@ -556,8 +608,13 @@ class WildStringWorkerClient:
                     raise WorkerProtocolUpgradeError(
                         f"Worker protocol v{PROTOCOL_VERSION} rejected on audio download (HTTP 426)"
                     )
-                if resp.status_code in (401, 403):
-                    raise WorkerAuthError(f"NAS audio access denied (HTTP {resp.status_code})")
+                if resp.status_code >= 400 and "Authorization" in headers:
+                    resp.read()
+                    _check_worker_auth(resp)
+                    if resp.status_code in (401, 403, 409):
+                        raise JobCancelledError(
+                            f"NAS audio access revoked (HTTP {resp.status_code})"
+                        )
                 if resp.status_code >= 400:
                     raise RuntimeError(f"NAS audio download returned HTTP {resp.status_code}")
                 path, nbytes, sha256_hex = self._write_response_to_file(
@@ -697,11 +754,10 @@ class WildStringWorkerClient:
                 raise WorkerProtocolUpgradeError(
                     f"Worker protocol v{PROTOCOL_VERSION} rejected on progress (HTTP 426): {resp.text}"
                 )
-            if resp.status_code in (401, 403):
-                raise WorkerAuthError(f"Progress update unauthorized (HTTP {resp.status_code})")
-            if resp.status_code == 409:
+            _check_worker_auth(resp)
+            if resp.status_code in (401, 403, 409):
                 raise JobCancelledError(
-                    f"Job {job_id} lease lost or cancelled (HTTP 409): {resp.text}"
+                    f"Job {job_id} lease lost or cancelled (HTTP {resp.status_code})"
                 )
             if resp.status_code >= 400:
                 LOGGER.warning(
@@ -728,25 +784,34 @@ class WildStringWorkerClient:
             return {}
 
     def complete_job(
-        self, job_id: str, payload: CompletePayload | TextEmbedPayload
+        self,
+        job_id: str,
+        payload: CompletePayload | TextEmbedPayload | EbookPayload,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         resp = self._post_with_retry(
             self._api_url(f"/api/v1/podcasts/transcription-jobs/{job_id}/complete"),
             payload=payload.to_worker_dict(),
             timeout=max(self.timeout, 120.0),
             idempotency_key=f"{job_id}:complete:{self.worker_name}",
+            cancel_event=cancel_event,
         )
         if resp.status_code == 426:
             raise WorkerProtocolUpgradeError(
                 f"Worker protocol v{PROTOCOL_VERSION} rejected on complete (HTTP 426): {resp.text}"
             )
-        if resp.status_code in (401, 403):
-            raise WorkerAuthError(f"Complete call unauthorized (HTTP {resp.status_code})")
-        if resp.status_code == 409:
+        if resp.status_code in (401, 403, 409):
             raise JobCancelledError(
-                f"Complete rejected because job {job_id} lease was lost or cancelled (HTTP 409)"
+                f"Complete rejected because job {job_id} lease was lost or cancelled (HTTP {resp.status_code})"
             )
         if resp.status_code >= 400:
+            if isinstance(payload, EbookPayload):
+                raise WorkerJobError(
+                    f"Ebook upload rejected (HTTP {resp.status_code})",
+                    error_code="upload_failed",
+                    retryable=resp.status_code in _RETRYABLE_HTTP_STATUS,
+                )
             raise RuntimeError(f"Complete call failed with HTTP {resp.status_code}: {resp.text}")
         if not resp.content:
             return {}
@@ -759,6 +824,7 @@ class WildStringWorkerClient:
         *,
         error_code: str = "worker_internal_error",
         retryable: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         try:
             resp = self._post_with_retry(
@@ -771,11 +837,18 @@ class WildStringWorkerClient:
                 },
                 timeout=self.timeout,
                 idempotency_key=f"{job_id}:fail:{self.worker_name}",
+                cancel_event=cancel_event,
             )
             if resp.status_code == 426:
                 raise WorkerProtocolUpgradeError(
                     f"Worker protocol v{PROTOCOL_VERSION} rejected on fail (HTTP 426): {resp.text}"
                 )
+            if resp.status_code in (401, 403, 409) or (
+                resp.status_code == 200 and resp.content and resp.json().get("cancelled") is True
+            ):
+                if cancel_event is not None:
+                    cancel_event.set()
+                return
             if resp.status_code >= 400:
                 LOGGER.warning(
                     "Fail report for job %s returned HTTP %s: %s",
@@ -783,7 +856,10 @@ class WildStringWorkerClient:
                     resp.status_code,
                     resp.text,
                 )
-        except WorkerProtocolUpgradeError:
+        except JobCancelledError:
+            # The heartbeat already signalled cancellation during retry backoff.
+            return
+        except (WorkerAuthError, WorkerProtocolUpgradeError):
             raise
         except Exception as exc:
             LOGGER.warning("Failed to report error for job %s: %s", job_id, exc)
@@ -1019,6 +1095,9 @@ class _BoundedPrefetcher:
                         dur_sec,
                         dl_sec + prep_sec,
                     )
+        except JobCancelledError:
+            hb.stop()
+            shutil.rmtree(temp_dir, ignore_errors=True)
         except (WorkerAuthError, WorkerProtocolUpgradeError) as exc:
             self.fatal_error = exc
             hb.stop()
@@ -1029,7 +1108,7 @@ class _BoundedPrefetcher:
                 self._client.fail_job(
                     job.job_id, str(exc), error_code=error_code, retryable=retryable
                 )
-            except WorkerProtocolUpgradeError as up_exc:
+            except (WorkerAuthError, WorkerProtocolUpgradeError) as up_exc:
                 self.fatal_error = up_exc
             hb.stop()
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1071,6 +1150,8 @@ def process_claimed_job(
     lyrics_separator: VocalSeparator | None = None,
     lyrics_aligner: LyricsAlignerBackend | None = None,
     text_embedder: TextEmbedder | None = None,
+    ebook_tts: EbookTtsBackend | None = None,
+    ebook_translator: EbookTranslatorBackend | None = None,
     vocal_cache: VocalStemCache | None = None,
     capabilities: dict[str, Any] | None = None,
     allow_after_chunk: bool = False,
@@ -1145,7 +1226,7 @@ def process_claimed_job(
                     error_code="missing_lyrics_text",
                     retryable=False,
                 )
-        elif job.job_type != "text_embed":
+        elif job.job_type not in TEXT_JOB_TYPES:
             raise WorkerJobError(
                 f"Unsupported job_type: {job.job_type!r}",
                 error_code="unsupported_job_type",
@@ -1199,7 +1280,42 @@ def process_claimed_job(
             ):
                 on_start_prefetch()
 
-        if job.job_type == "text_embed":
+        text_payload: TextEmbedPayload | EbookPayload | None = None
+        if job.job_type in EBOOK_JOB_TYPES:
+            narrating = job.job_type == "ebook_tts"
+            backend = ebook_tts if narrating else ebook_translator
+            if backend is None:
+                raise WorkerJobError(
+                    "Ebook backend unavailable", error_code="unsupported_job_type", retryable=False
+                )
+            started = time.monotonic()
+            on_progress("synthesizing" if narrating else "translating", 0, 1, 0.0)
+            check_lease()
+            reset_peak_vram(runtime.device)
+            if hasattr(backend, "cancel_event"):
+                backend.cancel_event = cancel_event
+            fields: dict[str, str | int]
+            if narrating:
+                audio = backend.synthesize(job.text, job.voice_id)
+                fields = {
+                    "tts_model": job.tts_model,
+                    "format": audio.format,
+                    "duration_ms": audio.duration_ms,
+                    "audio_base64": base64.b64encode(audio.audio).decode("ascii"),
+                }
+            else:
+                fields = {
+                    "translation_model": job.translation_model,
+                    "translation": backend.translate(job.text, job.target_lang),
+                }
+            text_payload = EbookPayload(
+                job.job_type,
+                config.worker_name,
+                fields,
+                time.monotonic() - started,
+                get_peak_vram_mib(runtime.device),
+            )
+        elif job.job_type == "text_embed":
             if text_embedder is None:
                 raise WorkerJobError(
                     "No text embedding model configured",
@@ -1231,16 +1347,16 @@ def process_claimed_job(
                 elapsed_sec=time.monotonic() - started,
                 peak_vram_mib=get_peak_vram_mib(runtime.device),
             )
+
+        if text_payload is not None:
             check_lease()
-            result = client.complete_job(job.job_id, text_payload)
+            result = client.complete_job(job.job_id, text_payload, cancel_event=cancel_event)
             wall_sec = time.monotonic() - started
             if outcome_sink is not None:
                 outcome_sink.update(wall_sec=wall_sec, peak_vram_mib=text_payload.peak_vram_mib)
             if status_tracker is not None:
                 status_tracker.mark_job_finished(status="completed", elapsed_sec=wall_sec)
-            LOGGER.info(
-                "Completed text_embed job %s (%d items, %.2fs)", job.job_id, len(vectors), wall_sec
-            )
+            LOGGER.info("Completed %s job %s (%.2fs)", job.job_type, job.job_id, wall_sec)
             return result
 
         if prefetched is not None:
@@ -1553,6 +1669,8 @@ def process_claimed_job(
         )
         return result
     except JobCancelledError as exc:
+        if heartbeat.fatal_error is not None:
+            raise heartbeat.fatal_error from None
         if status_tracker is not None:
             status_tracker.mark_job_finished(status="cancelled", error=str(exc))
         raise
@@ -1562,9 +1680,26 @@ def process_claimed_job(
         raise
     except Exception as exc:
         error_code, retryable = _classify_job_error(exc)
-        client.fail_job(job.job_id, str(exc), error_code=error_code, retryable=retryable)
+        # Model exceptions can contain the reader's paragraph or translation.
+        private = job.job_type in EBOOK_JOB_TYPES
+        detail = error_code if private else str(exc)
+        client.fail_job(
+            job.job_id,
+            detail,
+            error_code=error_code,
+            retryable=retryable,
+            cancel_event=cancel_event,
+        )
+        if cancel_event.is_set():
+            if status_tracker is not None:
+                status_tracker.mark_job_finished(status="cancelled")
+            check_lease()
         if status_tracker is not None:
-            status_tracker.mark_job_finished(status="failed", error=f"{error_code}: {exc}")
+            status_tracker.mark_job_finished(
+                status="failed", error=detail if private else f"{error_code}: {detail}"
+            )
+        if private:
+            raise WorkerJobError(detail, error_code=error_code, retryable=retryable) from None
         raise
     finally:
         heartbeat.stop()
@@ -1582,6 +1717,8 @@ def run_worker_loop(
     lyrics_separator: VocalSeparator | None = None,
     lyrics_aligner: LyricsAlignerBackend | None = None,
     text_embedder: TextEmbedder | None = None,
+    ebook_tts: EbookTtsBackend | None = None,
+    ebook_translator: EbookTranslatorBackend | None = None,
     stop_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
@@ -1597,6 +1734,8 @@ def run_worker_loop(
         "voiceprint_only": voiceprint_extractor,
         "lyrics_align": lyrics_aligner,
         "text_embed": text_embedder,
+        "ebook_tts": ebook_tts,
+        "ebook_translate": ebook_translator,
     }
     effective_job_types = [
         jt for jt in dict.fromkeys(config.job_types) if backends.get(jt) is not None
@@ -1756,6 +1895,13 @@ def run_worker_loop(
             embedding_model=text_embedder.model_id,
             embedding_dim=text_embedder.embedding_dim,
         )
+    if "ebook_tts" in effective_job_types:
+        capabilities.update(ebook_tts=True, tts_model=ebook_tts.tts_model_id)
+    if "ebook_translate" in effective_job_types:
+        capabilities.update(
+            ebook_translate=True,
+            translation_model=ebook_translator.translation_model_id,
+        )
     if can_after_chunk:
         capabilities["after_chunk"] = True
 
@@ -1871,18 +2017,23 @@ def run_worker_loop(
         status_server.start()
         LOGGER.info("Local status dashboard listening on %s", status_server.url)
 
+    model_families = {
+        "transcribe": (engine, voiceprint_extractor),
+        "lyrics_align": (lyrics_separator, lyrics_aligner),
+        "text_embed": (text_embedder,),
+        "ebook_tts": (ebook_tts,),
+        "ebook_translate": (ebook_translator,),
+    }
+
+    def _unload_family(family: str) -> None:
+        for model in model_families[family]:
+            if model is not None:
+                model.unload()
+
     def _unload_all() -> None:
         nonlocal models_active, active_model_family
-        if engine is not None:
-            engine.unload()
-        if voiceprint_extractor is not None:
-            voiceprint_extractor.unload()
-        if lyrics_separator is not None:
-            lyrics_separator.unload()
-        if lyrics_aligner is not None:
-            lyrics_aligner.unload()
-        if text_embedder is not None:
-            text_embedder.unload()
+        for family in model_families:
+            _unload_family(family)
         models_active = False
         active_model_family = None
         tracker.mark_models_unloaded()
@@ -1890,15 +2041,7 @@ def run_worker_loop(
     def _prepare_model_family(target_family: str) -> None:
         nonlocal active_model_family
         if active_model_family is not None and active_model_family != target_family:
-            if active_model_family == "transcribe" and engine is not None:
-                engine.unload()
-            elif active_model_family == "text_embed" and text_embedder is not None:
-                text_embedder.unload()
-            elif active_model_family == "lyrics_align":
-                if lyrics_separator is not None:
-                    lyrics_separator.unload()
-                if lyrics_aligner is not None:
-                    lyrics_aligner.unload()
+            _unload_family(active_model_family)
         active_model_family = target_family
 
     LOGGER.info(
@@ -2023,8 +2166,9 @@ def run_worker_loop(
 
             if job is not None:
                 models_active = True
-                if job.job_type in {"transcribe", "lyrics_align", "text_embed"}:
-                    _prepare_model_family(job.job_type)
+                _prepare_model_family(
+                    "transcribe" if job.job_type == "voiceprint_only" else job.job_type
+                )
                 outcome_sink: dict[str, Any] = {}
                 try:
                     process_claimed_job(
@@ -2038,6 +2182,8 @@ def run_worker_loop(
                         lyrics_separator=lyrics_separator,
                         lyrics_aligner=lyrics_aligner,
                         text_embedder=text_embedder,
+                        ebook_tts=ebook_tts,
+                        ebook_translator=ebook_translator,
                         vocal_cache=vocal_cache,
                         capabilities=capabilities,
                         allow_after_chunk=can_after_chunk,
@@ -2086,9 +2232,13 @@ def run_worker_loop(
                 except (WorkerAuthError, WorkerProtocolUpgradeError):
                     raise
                 except JobCancelledError as exc:
-                    if job.job_type == "text_embed" and text_embedder is not None:
-                        text_embedder.unload()
-                    LOGGER.info("Job %s stopped by server: %s", job.job_id, exc)
+                    if job.job_type in TEXT_JOB_TYPES:
+                        _unload_family(job.job_type)
+                        active_model_family = None
+                        models_active = False
+                        tracker.mark_models_unloaded()
+                    if job.job_type not in EBOOK_JOB_TYPES:
+                        LOGGER.info("Job %s stopped by server: %s", job.job_id, exc)
                 except Exception as exc:
                     consecutive_job_failures += 1
                     LOGGER.exception("Job %s failed: %s", job.job_id, exc)
