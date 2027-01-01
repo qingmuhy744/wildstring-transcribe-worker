@@ -9,6 +9,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import socket
 import sys
 import time
@@ -25,6 +26,8 @@ from wildstring_transcribe import (
     PROTOCOL_VERSION,
     __version__,
 )
+from wildstring_transcribe.ebook_translate import DEFAULT_TRANSLATION_MODEL, HyMt3TranslatorBackend
+from wildstring_transcribe.ebook_tts import DEFAULT_TTS_MODEL, Zonos3Backend
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
 from wildstring_transcribe.engines.registry import create_engine, list_engines
 from wildstring_transcribe.exporters import export_segments_json, export_srt, export_txt
@@ -47,7 +50,7 @@ from wildstring_transcribe.runtime import (
     resolve_model_source,
     resolve_runtime,
 )
-from wildstring_transcribe.schemas import TextEmbedItem, validate_player_segments
+from wildstring_transcribe.schemas import TextEmbedItem, ebook_model_id, validate_player_segments
 from wildstring_transcribe.text_embed import TextEmbedder
 from wildstring_transcribe.voiceprint import (
     VoiceprintBackend,
@@ -58,6 +61,7 @@ from wildstring_transcribe.voiceprint import (
 from wildstring_transcribe.worker import (
     DEFAULT_EMBED_BATCH_SIZE,
     DEFAULT_JOB_TYPES,
+    SUPPORTED_JOB_TYPES,
     WildStringWorkerClient,
     WorkerAuthError,
     WorkerConfig,
@@ -291,9 +295,9 @@ def _parse_job_types(raw: str | None, *, no_voiceprint: bool) -> tuple[str, ...]
         jt = part.strip().lower()
         if not jt:
             continue
-        if jt not in DEFAULT_JOB_TYPES:
+        if jt not in SUPPORTED_JOB_TYPES:
             raise SystemExit(
-                f"Unsupported job type {jt!r}; choose from {', '.join(DEFAULT_JOB_TYPES)}"
+                f"Unsupported job type {jt!r}; choose from {', '.join(SUPPORTED_JOB_TYPES)}"
             )
         if jt not in chosen:
             chosen.append(jt)
@@ -474,7 +478,37 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument(
         "--job-types",
         default=_env_str("WILDSTRING_WORKER_JOB_TYPES", "auto"),
-        help="Default auto enables transcribe, audiobook, voiceprint_only, lyrics_align and text_embed when installed. Pass a comma-separated list to restrict jobs.",
+        help="Default auto enables audio jobs and text_embed when installed. Use an explicit comma-separated list to enable ebook_tts or ebook_translate.",
+    )
+    worker_p.add_argument(
+        "--tts-model",
+        default=os.getenv("WILDSTRING_WORKER_TTS_MODEL", DEFAULT_TTS_MODEL),
+        help="Public ebook_tts model ID (default: %(default)s).",
+    )
+    worker_p.add_argument(
+        "--tts-model-path",
+        default=_env_str("WILDSTRING_WORKER_TTS_MODEL_PATH"),
+        help="Local ZONOS3 GGUF directory, hf://org/repo or modelscope://org/repo.",
+    )
+    worker_p.add_argument(
+        "--zonos3-cli",
+        default=_env_str("WILDSTRING_WORKER_ZONOS3_CLI", "zonos3-cli"),
+        help="ZONOS3 GGUF executable name or path.",
+    )
+    worker_p.add_argument(
+        "--translation-model",
+        default=os.getenv("WILDSTRING_WORKER_TRANSLATION_MODEL", DEFAULT_TRANSLATION_MODEL),
+        help="Public ebook_translate model ID (default: %(default)s).",
+    )
+    worker_p.add_argument(
+        "--translation-model-path",
+        default=_env_str("WILDSTRING_WORKER_TRANSLATION_MODEL_PATH"),
+        help="Local Hy-MT3 Transformers model directory.",
+    )
+    worker_p.add_argument(
+        "--translation-base-url",
+        default=_env_str("WILDSTRING_WORKER_TRANSLATION_BASE_URL"),
+        help="Use this trusted OpenAI-compatible server instead of local Transformers.",
     )
     worker_p.add_argument(
         "--poll-interval",
@@ -963,12 +997,12 @@ def _resolve_tuning_field_sources(
     return sources
 
 
-def _check_embed_dependencies(*, auto: bool = False) -> bool:
+def _check_hf_dependencies(job_type: str, *, auto: bool = False) -> bool:
     missing = [m for m in ("torch", "transformers") if importlib.util.find_spec(m) is None]
     if not missing:
         return True
     message = (
-        f"text_embed requires {', '.join(missing)}. Install with `uv sync --frozen --extra hf`."
+        f"{job_type} requires {', '.join(missing)}. Install with `uv sync --frozen --extra hf`."
     )
     if not auto:
         raise SystemExit(message)
@@ -977,7 +1011,7 @@ def _check_embed_dependencies(*, auto: bool = False) -> bool:
 
 
 def _cmd_embed_text(args: argparse.Namespace) -> int:
-    _check_embed_dependencies()
+    _check_hf_dependencies("text_embed")
     if not args.query.strip() or not args.document.strip():
         raise SystemExit("--query and --document must be non-empty")
     runtime = resolve_runtime(device=args.device, dtype=args.dtype)
@@ -1015,7 +1049,7 @@ def _cmd_worker(
 
     job_types = _parse_job_types(args.job_types, no_voiceprint=args.no_voiceprint)
     auto = args.job_types.strip().lower() == "auto"
-    if "text_embed" in job_types and not _check_embed_dependencies(auto=auto):
+    if "text_embed" in job_types and not _check_hf_dependencies("text_embed", auto=auto):
         job_types = tuple(job for job in job_types if job != "text_embed")
     if args.embed_batch_size < 1:
         raise SystemExit("--embed-batch-size must be positive")
@@ -1040,6 +1074,29 @@ def _cmd_worker(
         chunk_target_sec=args.chunk_sec,
         voiceprint_device=args.voiceprint_device,
     )
+    ebook_tts = None
+    ebook_translator = None
+    try:
+        if "ebook_tts" in job_types:
+            model = ebook_model_id(args.tts_model)
+            cli = shutil.which(args.zonos3_cli)
+            if not cli:
+                raise SystemExit("ebook_tts requires zonos3-cli on PATH or --zonos3-cli PATH")
+            ebook_tts = Zonos3Backend(
+                model, cli=cli, model_path=args.tts_model_path, device=args.device
+            )
+        if "ebook_translate" in job_types:
+            model = ebook_model_id(args.translation_model)
+            if not args.translation_base_url:
+                _check_hf_dependencies("ebook_translate")
+            ebook_translator = HyMt3TranslatorBackend(
+                runtime,
+                model,
+                model_path=args.translation_model_path,
+                base_url=args.translation_base_url,
+            )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     transcriber, voiceprint_extractor = _build_backends(args, runtime, need_engine=need_engine)
     lyrics_separator = (
         create_vocal_separator(args.lyrics_separator, device=runtime.device)
@@ -1099,6 +1156,8 @@ def _cmd_worker(
             text_embedder=TextEmbedder(runtime, args.embed_model)
             if "text_embed" in job_types
             else None,
+            ebook_tts=ebook_tts,
+            ebook_translator=ebook_translator,
         )
     except WorkerAuthError as exc:
         print(f"Error: {exc}", file=sys.stderr)
