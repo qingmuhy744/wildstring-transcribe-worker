@@ -184,10 +184,36 @@ Set `WILDSTRING_WORKER_JOB_TYPES` or pass `--job-types` on each machine. Choose 
 | Podcast episodes and speaker backfill | `transcribe,voiceprint_only` |
 | Lyrics alignment | `lyrics_align` |
 | Text embeddings | `text_embed` |
-| All installed capabilities | `auto` |
+| Ebook narration and translation | `ebook_tts,ebook_translate` |
+| Audio jobs and text embeddings with installed dependencies | `auto` |
 | Books and podcasts, including speaker backfill | `audiobook,transcribe,voiceprint_only` |
 
 Book and music grants in WildString still apply. Use WildString v0.9.1-alpha.9 or later before enabling `audiobook`. The `transcribe` capability alone only receives podcast episodes.
+
+### Ebook narration and translation
+
+Use this source checkout with WildString v0.14.0 or later. Grant the node access to the relevant book libraries. Each job discloses one paragraph to the node. Enable either or both jobs explicitly with `--job-types` or `WILDSTRING_WORKER_JOB_TYPES`. The default `auto` and the voiceprint-only container leave both disabled.
+
+**Narration** uses the upstream [ZONOS3 GGUF runtime](https://github.com/Zyphra/ZONOS3-Mini/tree/main/servers/ggml). Build its `zonos3-cli` target with the ggml and zyphra-textnorm submodules, CMake, C++ and Rust. Put the executable on PATH or pass `--zonos3-cli /path/to/zonos3-cli`. The first request downloads the two GGUF files and selected voice from [Zyphra/ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini/tree/main/gguf) into the worker model cache. FFmpeg with `libopus` gives compact Opus audio. WAV is the fallback.
+
+```bash
+uv run --frozen wildstring-transcribe worker --job-types ebook_tts
+uv run --frozen wildstring-transcribe worker --job-types ebook_tts --tts-model-path /models/zonos3/gguf
+```
+
+`--tts-model-path` accepts `hf://org/repo`, `modelscope://org/repo` or a directory containing `backbone-ptq.gguf`, `zac-keep2.gguf` and the upstream `voices/` tree. For offline use, provision all eight [speaker files](docs/worker-protocol-v1.md#39-ebook_tts-电子书段落朗读). A local `voices/<voice_id>.npy` overrides its preset. Keep voice files identical across nodes and clients for a given model ID. The CLI uses its native default device in auto mode. Use `--device cuda` with a CUDA build or `--device cpu` for CPU inference.
+
+**Translation** loads [Hy-MT3-1.8B](https://huggingface.co/tencent/Hy-MT3-1.8B) on the first request with the existing `hf` extra. Use `--translation-model-path` for local Transformers weights. Alternatively, point `--translation-base-url` at a trusted OpenAI-compatible chat server such as a local GGUF server. The endpoint receives the paragraph and takes precedence over local weights. It receives no Worker token. Use a server that accepts unauthenticated requests from this node.
+
+```bash
+uv run --frozen --extra hf wildstring-transcribe worker --job-types ebook_tts,ebook_translate
+uv run --frozen wildstring-transcribe worker --job-types ebook_translate \
+  --translation-base-url http://127.0.0.1:8080/v1 --translation-model tencent/Hy-MT3-1.8B
+```
+
+`--tts-model` and `--translation-model` set the public model IDs. They default to `Zyphra/ZONOS3-Mini` and `tencent/Hy-MT3-1.8B`. Keep local paths in the separate path settings. See [the environment equivalents](.env.example) and [Worker Protocol v1 §§3.9–3.10](docs/worker-protocol-v1.md#39-ebook_tts-电子书段落朗读).
+
+The worker unloads the previous local model family before switching between MOSS, lyrics alignment, Qwen3, narration and translation. Idle unloading follows `--idle-unload-sec`. Each ZONOS3 subprocess releases memory on exit. An external chat server manages its own memory, so budget for it separately if it shares the GPU.
 
 ### Local Tuning & Protocol v1 Notes
 
@@ -258,3 +284,5 @@ uv run pytest -v
 ## License
 
 [Apache-2.0](LICENSE)
+
+Thanks to [kyoro1123/baybook](https://github.com/kyoro1123/baybook) ([GPL-3.0](https://github.com/kyoro1123/baybook/blob/main/LICENSE)) for inspiring the ZONOS3-Mini and Hy-MT3 1.8B reading workflow across devices and compute nodes, especially the handling of punctuation and natural pauses.
