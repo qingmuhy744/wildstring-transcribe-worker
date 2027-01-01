@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.5] - 2027-01-01
+
+- Add opt-in `ebook_tts` (ZONOS3-0.1B narration with 8 voice presets, `--zonos3-timeout-sec` default `120s`, and pinned ModelScope revision + GGUF SHA-256 verification) and `ebook_translate` (Hy-MT3 translation) capabilities to Worker Protocol v1 for WildString `v0.14.0+`.
+- Add automatic `422 invalid_worker_job_types` downgrade fallback so nodes configured with explicit `ebook_tts` or `ebook_translate` keep claiming supported job types against older servers without stalling transcription.
+
 ## [0.1.4] - 2027-01-01
 
 - Add batched `text_embed` capability to Worker Protocol v1 using `Qwen/Qwen3-Embedding-0.6B` (1024-dim L2-normalized float32 embeddings, optional query instruction, chunked batching with lease renewal, cancellation, and idle unload; reuses the existing `hf` extra), and pass bounded `wait_sec` (`<= 25s`) on idle `/claim` long-polling for instant query wakeup on WildString `v0.13.0+` while remaining compatible with older servers.

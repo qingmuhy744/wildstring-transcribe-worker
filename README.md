@@ -7,14 +7,14 @@ Cross-platform, stateless podcast transcription and speaker voiceprint worker fo
 - **Pluggable Engine & Voiceprint Architecture**: `TranscriptionEngine` (`engines/`) and `VoiceprintBackend` (`voiceprint.py`) decouple model implementations (`moss-hf`, `moss-vllm` + default `campplus-onnx` 192-d ONNX / optional `wespeaker-resnet34-lm-onnx` / `ecapa-speechbrain`) from the invariant [Worker Protocol v1](docs/worker-protocol-v1.md) submission contract.
 - **Cross-Platform Pure Python + Lightweight NAS Container**: No `.sh` scripts; supports Linux/Windows CUDA (`bfloat16`, 540s chunks), macOS Apple Silicon MPS (`float16`, 270s chunks), remote `vllm` servers, and a standalone lightweight CPU Docker image (`Dockerfile`) for `voiceprint_only` jobs on NAS (~260 MB RAM, zero PyTorch).
 
-## Release v0.1.4
+## Release v0.1.5
 
-Use [Worker v0.1.4](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.4) with WildString v0.13.0. Nodes with the `hf` extra can encode queries and documents in batches using Qwen3. The source archive also includes a standalone [handwriting OCR evaluation script](#offline-handwriting-ocr-evaluation). Explicit job filters and library grants still apply. The server and worker speak [Worker Protocol v1](docs/worker-protocol-v1.md). Stop older nodes before an upgrade and restart them once the server is ready.
+Use [Worker v0.1.5](https://github.com/qingmuhy744/wildstring-transcribe-worker/releases/tag/v0.1.5) with WildString v0.14.0. This release adds opt-in `ebook_tts` (ZONOS3-0.1B narration with 8 voice presets, `120s` default timeout, and pinned ModelScope revision + GGUF SHA-256 verification) and `ebook_translate` (Hy-MT3 translation) under [Worker Protocol v1](docs/worker-protocol-v1.md), plus automatic `422 invalid_worker_job_types` downgrade fallback against older servers. Explicit job filters and library grants still apply. Stop older nodes before an upgrade and restart them once the WildString v0.14.0 server is ready.
 
 For a wheel installation, download the wheel and verify its SHA-256 against the release checksums. In a Python 3.11–3.13 virtual environment, install only the extras needed by this node. For local MOSS, ONNX voiceprints and lyrics alignment together, run:
 
 ```bash
-python -m pip install './wildstring_transcribe_worker-0.1.4-py3-none-any.whl[all,lyrics-align]'
+python -m pip install './wildstring_transcribe_worker-0.1.5-py3-none-any.whl[all,lyrics-align]'
 wildstring-transcribe check
 ```
 

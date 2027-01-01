@@ -82,7 +82,7 @@ Request:
     },
     "models_loaded": true,
     "active_job_id": null,
-    "version": "0.1.4",
+    "version": "0.1.5",
     "tuning": {
       "mode": "auto",
       "source": "default",
@@ -180,7 +180,7 @@ Request:
     },
     "models_loaded": true,
     "active_job_id": "job_01J...",
-    "version": "0.1.4",
+    "version": "0.1.5",
     "tuning": {
       "mode": "bounded",
       "source": "env",
