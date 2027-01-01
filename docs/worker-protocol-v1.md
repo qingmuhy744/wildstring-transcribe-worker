@@ -13,6 +13,7 @@ This document defines the HTTP pull contract between stateless compute nodes (`w
   - Pluggable internal execution layers (`TranscriptionEngine` + `VoiceprintBackend`): different ASR/diarization models (`moss-hf`, `moss-vllm`, future WhisperX/FunASR/two-stage models) and speaker embedders (`campplus-onnx` 192-d default, `wespeaker-resnet34-lm-onnx` 256-d, `ecapa-speechbrain` 192-d) normalize to the same global timeline and **submit the exact same Worker Protocol v1 payload**.
   - Supports both full `transcribe` jobs (ASR + diarization + optional voiceprints) and lightweight `voiceprint_only` jobs (extracting cluster centroids and cue seeds over pre-transcribed `input_segments`, e.g. in a dedicated NAS worker container after cloud ASR).
   - Encodes `text_embed` jobs directly from text. The server owns document selection, indexing, retrieval and storage.
+  - Narrates or translates one authorized paragraph per `ebook_tts` or `ebook_translate` job. Only the server owns book grants, paragraph hashes and cached results.
   - Pulls queued jobs matching its advertised `capabilities`. For audio jobs it downloads audio (direct RSS source with `audio_sha256` / duration DAI check first, compact/original NAS audio fallback), normalizes to 16 kHz mono WAV, runs the selected pipeline, and submits standardized results with idempotent retries.
 - **WildString Server (NAS)**
   - Owns worker authentication (`transcription_workers` table storing SHA-256 hashes of per-node bearer tokens), user library isolation, job lease scheduling, and SSE notifications (`GET /api/v1/events`).
@@ -31,7 +32,8 @@ X-WildString-Worker-Protocol: 1
 - Worker tokens are scoped solely to transcription job lifecycle endpoints and job-scoped audio fallback downloads (`GET /api/v1/podcasts/transcription-jobs/{job_id}/audio`).
 - Worker tokens are **never** sent to `source_audio_url` (public RSS/podcast CDNs) or across cross-origin HTTP redirects.
 - Workers reject non-`http(s)` audio URLs and cap streaming downloads at `1 GiB` (`MAX_AUDIO_BYTES`, matching WildString's podcast audio limit).
-- HTTP `401` / `403` terminates the worker (`exit 2`); HTTP `426 Upgrade Required` terminates the worker immediately with a protocol upgrade message (`exit 3`) rather than retrying.
+- A `401` or `403` on `/claim`, or an explicit `invalid_worker_token` or `worker_auth_required` from WildString, terminates the worker (exit 2). A job-scoped `401`, `403` or `409` without such a code invalidates that job. HTTP `426 Upgrade Required` stops the worker for a protocol upgrade (exit 3).
+- Model downloads and translation endpoints receive no WildString credentials.
 
 ## 3. Endpoints
 
@@ -102,6 +104,8 @@ Top-level `telemetry` whitelist (optional on both `/claim` and `/progress`, NEVE
 - `version`: `str`
 - `tuning`: `{mode: "auto"|"bounded"|"fixed", source: "default"|"file"|"env"|"cli"|"measured", preference: "auto"|"batch"|"interactive", strategy: "baseline"|"batch"|"interactive"|"custom", prefetch: bool, idle_unload_sec: number, chunk_target_sec: number, vocal_cache_enabled: bool, vram_limit_mib?: int, wait_limit_sec?: number}`.
 - Hardware sampling is strictly **non-blocking** on `/claim` and `/progress` critical paths: it reuses an in-memory cache (`5s` TTL, `30s` max serve window while a single coalesced background daemon thread refreshes with a `4s` subprocess timeout), omits `gpu` if no fresh sample is ready yet, never proactively imports `torch` or initializes a CUDA context, and works without enabling the local HTTP status server (`status_port = 0`). Logs, URLs, credentials, file paths, lyrics, and history are **never** included.
+
+Temporary claims omit `text_embed`, `ebook_tts` and `ebook_translate` from `job_types` and omit their flags, model IDs and embedding dimension. See §§3.9–3.10 for opt-in ebook capabilities.
 
 Scheduling capability flags in `capabilities`:
 - `after_chunk: true`: advertised **only** when the node supports both `transcribe` and `lyrics_align` with chunk checkpointing enabled (disabled via `--no-after-chunk`).
@@ -193,7 +197,7 @@ Request:
 }
 ```
 
-`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`, `"separating"`, `"aligning"`, `"embedding"`.
+`stage` values: `"downloading"`, `"chunking"`, `"transcribing"`, `"voiceprint"`, `"separating"`, `"aligning"`, `"embedding"`, `"synthesizing"`, `"translating"`.
 
 Responses:
 - `200 OK`: `{"ok": true, "cancelled": false, "priority_pending": false, "lease_expires_at": "2026-12-16T08:10:00Z"}`
@@ -205,7 +209,7 @@ Responses:
 
 `POST /api/v1/podcasts/transcription-jobs/{job_id}/complete`
 
-Headers include `Idempotency-Key: {job_id}:complete:{worker_name}`. Workers retry transient network errors and HTTP `429`/`5xx` with exponential backoff; HTTP `409` indicates the lease was revoked/cancelled and aborts without calling `/fail`.
+Headers include `Idempotency-Key: {job_id}:complete:{worker_name}`. For both `/complete` and `/fail`, the worker percent-encodes non-ASCII names as UTF-8 in the header and retains the original name in JSON. Workers retry transient network errors and HTTP `429`/`5xx` with exponential backoff. A job-scoped HTTP `403` or `409` aborts the job without calling `/fail`.
 
 `cluster_embeddings` (`{}`) and `cue_seeds` (`[]`) are **optional** and may be empty when `extract_voiceprints` is `false` or when transcripts come from a cloud ASR provider without speaker embeddings. For `job_type: "voiceprint_only"`, `transcription_model` is `null`.
 
@@ -309,7 +313,7 @@ Request:
 }
 ```
 
-Standard `error_code` values: `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `invalid_lyrics_line_ids`, `invalid_text_embed_job`, `inference_oom`, `lease_expired`, `episode_not_found`, `worker_internal_error`.
+Standard `error_code` values include `audio_download_failed`, `audio_checksum_mismatch`, `audio_decode_failed`, `unsupported_job_type`, `missing_input_segments`, `missing_voiceprint_backend`, `missing_lyrics_text`, `invalid_lyrics_line_ids`, `invalid_text_embed_job`, `invalid_ebook_tts_job`, `invalid_ebook_translate_job`, `network_error`, `upload_failed`, `inference_oom`, `lease_expired`, `episode_not_found` and `worker_internal_error`.
 
 ### 3.6 `lyrics_align` Job Type
 
@@ -382,6 +386,106 @@ WildString v0.13.0 只接受 `Qwen/Qwen3-Embedding-0.6B` 和 1024 维。交互�
 ```
 
 `vectors` 与输入逐项同序，原样返回 `id`。每个 `embedding` 是完整的 1024 维 JSON 数字数组，按 float32 做 L2 归一化。服务端可按 `job_id` 和条目 `id` 回填 pgvector 的 `vector(1024)`，只在相同模型与维度内做余弦检索。文本结果不含原文、音频字段或声纹。耗时 `elapsed_sec` 包含按需加载、编码和进度请求，不含上传。`item_count` 为向量条数，`peak_vram_mib` 为任务期间 PyTorch 的 CUDA 峰值分配量（MiB），CPU 与 MPS 为 `null`。
+
+### 3.9 `ebook_tts` 电子书段落朗读
+
+WildString v0.14.0 起，读者和节点都需要目标书库的授权。朗读和翻译可分别部署。以下是同时启用两项能力的常规 `POST /api/v1/podcasts/transcription-jobs/claim` 请求示例。只开一项时，移除另一项的任务类型、布尔标志及模型字段。
+
+```json
+{
+  "protocol_version": 1,
+  "worker_name": "company-pc",
+  "wait_sec": 25,
+  "capabilities": {
+    "job_types": ["ebook_tts", "ebook_translate"],
+    "ebook_tts": true,
+    "tts_model": "Zyphra/ZONOS3-Mini",
+    "ebook_translate": true,
+    "translation_model": "tencent/Hy-MT3-1.8B"
+  }
+}
+```
+
+两种模型 ID 去首尾空白后必须为 1–256 个 UTF-8 字节且不含 NUL。服务端按模型精确派单。`wait_sec` 取 0–25，沿用原有长轮询。三种临时领取 `priority_only`、`prefetch_only`、`before_prefetch` 均不得声明电子书任务，否则服务端返回 422。
+
+**领取响应**
+
+```json
+{
+  "job_id": "cj_1",
+  "job_type": "ebook_tts",
+  "lease_sec": 600,
+  "text": "那晚桥上的雾很浓，don’t look back——他对自己说……",
+  "voice_id": "warm_narrator",
+  "tts_model": "Zyphra/ZONOS3-Mini"
+}
+```
+
+`text` 是服务端清洗后的单个非空段落，无需下载音频。无效载荷（包括未知音色、空正文、缺失或不匹配的模型）走同任务 `/fail`，传 `error_code="invalid_ebook_tts_job"` 和 `retryable=false`。有效任务以 `stage="synthesizing"` 发送 `/progress` 并定期续租，使用 §3.3 的非阻塞顶层 `telemetry`。
+
+**标准声纹**采用 [ZONOS3-Mini 固定版本的 gguf/voices](https://huggingface.co/Zyphra/ZONOS3-Mini/tree/8843977b1f3340c2bd8d7082692809ad5189e33c/gguf/voices)。以下路径相对该目录。每个文件是 896 字节的 NPY，含 128 字节文件头和 192 个小端 float32 值。节点和客户端可用相同文件复现说话人条件。自定义声纹应使用独立模型 ID，并在所有同模型节点同步。
+
+| voice_id | 声纹文件 |
+| --- | --- |
+| `warm_narrator` | `Mandarin Chinese/Haoran_zh-energetic_M_1.embedding.npy` |
+| `calm_narrator` | `English/Rupert_en-British_M_1.embedding.npy` |
+| `bright_narrator` | `Mandarin Chinese/Meilin_zh-energetic_F_1.embedding.npy` |
+| `deep_narrator` | `English/Wyatt_en-American_M_1.embedding.npy` |
+| `gentle_storyteller` | `English/Savannah_en-American_F_1.embedding.npy` |
+| `lively_storyteller` | `English/Jett_en-energetic_M_1.embedding.npy` |
+| `clear_reader` | `English/Imogen_en-British_F_1.embedding.npy` |
+| `soft_reader` | `English/Willow_en-asrm_F_1.embedding.npy` |
+
+**完成请求**带 `Idempotency-Key: cj_1:complete:company-pc`。以下 Base64 已截短，仅示意字段。
+
+```json
+{
+  "protocol_version": 1,
+  "job_type": "ebook_tts",
+  "worker_name": "company-pc",
+  "tts_model": "Zyphra/ZONOS3-Mini",
+  "format": "opus",
+  "duration_ms": 4820,
+  "audio_base64": "T2dnUwAC...",
+  "metrics": {"elapsed_sec": 0.42, "peak_vram_mib": 1480}
+}
+```
+
+长段落优先在句末、分号或换行处切分，保留 `don’t`、`——` 和 `……`。ZONOS3 使用 `seed=1`、`speaking_rate=14`（字节/秒）、`loudness=-18`（LUFS）、`fmax=18000`（Hz）。拼接时淡入淡出，按原速合成，客户端控制播放速度。
+
+`duration_ms` 为含停顿的正整数毫秒数。`audio_base64` 用标准 Base64，解码后最多 16 MiB。超限时跳过上传，向 `/fail` 上报 `upload_failed` 和 `retryable=false`。默认 `opus` 至少 28 字节，以 `OggS\x00` 开头，`audio[26] > 0`，首包在偏移 `27 + audio[26]` 处以 `OpusHead` 开头。无可用 FFmpeg/libopus 时回退 `wav`，至少 44 字节，偏移 0 为 `RIFF`、偏移 8 为 `WAVE`。
+
+### 3.10 `ebook_translate` 电子书段落互译
+
+按 §3.9 声明 `ebook_translate` 和 `translation_model`。服务端下发一段正文和目标语言。
+
+```json
+{
+  "job_id": "cj_2",
+  "job_type": "ebook_translate",
+  "lease_sec": 600,
+  "text": "Project Hail Mary launched before dawn.",
+  "target_lang": "zh-CN",
+  "translation_model": "tencent/Hy-MT3-1.8B"
+}
+```
+
+`target_lang` 只接受 `zh-CN` 或 `en`。正文、目标语言或模型缺失或非法时，向 `/fail` 上报 `invalid_ebook_translate_job` 和 `retryable=false`。本地推理时，若套用对话模板后的输入已占满 Worker 的 8192 token 预算，也按无效输入处理。有效任务通过 `/progress` 以 `stage="translating"` 续租，附非阻塞 `telemetry`。完成时返回原模型 ID 和纯译文，去掉首尾空白、思考块、附加引号、说明与寒暄。空译文和含 NUL 的译文不得提交。
+
+```json
+{
+  "protocol_version": 1,
+  "job_type": "ebook_translate",
+  "worker_name": "company-pc",
+  "translation_model": "tencent/Hy-MT3-1.8B",
+  "translation": "「圣母计划」在黎明前发射升空。",
+  "metrics": {"elapsed_sec": 0.28, "peak_vram_mib": 1520}
+}
+```
+
+**两类任务的提交与撤权**均沿用 §3.4 的 `/complete` 与 `Idempotency-Key: {job_id}:complete:{worker_name}`。网络重试复用原请求体和键。服务端在领取、续租和完成时复核读者与节点授权、书籍版本及段落 SHA-256。收到任务级 403（`book_access_revoked`、`worker_not_authorized`）、409（`ebook_paragraph_changed`、`job_lease_lost`、`job_cancelled_or_lease_lost`）或取消指示时，停止处理并丢弃结果，不再发送或重试 `/complete` 和 `/fail`，继续领取下一任务。全局鉴权错误按 §2 处理。`peak_vram_mib` 仅反映 Worker 进程中 PyTorch 的 CUDA 峰值，无法测量时为 `null`。正文和译文不进入遥测、状态页或错误详情。
+
+感谢 [kyoro1123/baybook](https://github.com/kyoro1123/baybook)（[GPL-3.0](https://github.com/kyoro1123/baybook/blob/main/LICENSE)）为 ZONOS3-Mini / Hy-MT3 1.8B 端云协同朗读、标点清洗和自然停顿处理提供的启发。
 
 ## 4. WildString Local `segments.json` Compatibility
 
