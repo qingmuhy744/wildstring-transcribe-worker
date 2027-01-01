@@ -19,9 +19,11 @@ import pytest
 import soundfile as sf
 
 from wildstring_transcribe.ebook_tts import (
+    _MODELSCOPE_REVISION,
     DEFAULT_TTS_MODEL,
     VOICE_PRESETS,
     EbookAudioTooLarge,
+    EbookTtsTimeoutError,
     TtsAudioOutput,
     Zonos3Backend,
     _split_text,
@@ -108,11 +110,11 @@ def requests(monkeypatch, backend):
     calls = []
     run = backend._run
 
-    def fake_cli(command):
+    def fake_cli(command, *, timeout_sec=None):
         if command[0] == "ffmpeg-without-libopus":
             return 1
         if command[0] != "zonos3-cli":
-            return run(command)
+            return run(command, timeout_sec=timeout_sec)
         assert command[:3] == ["zonos3-cli", str(backend.directory / "backbone-ptq.gguf"), "--cpu"]
         assert "private " not in " ".join(command)
         if command[3] == "--request":
@@ -170,6 +172,8 @@ def test_real_ffmpeg_opus_round_trip(backend, requests):
 
 @pytest.mark.parametrize("hub", ["hf", "modelscope"])
 def test_downloads_are_lazy_and_cached_by_hub(monkeypatch, tmp_path, hub):
+    import hashlib
+
     monkeypatch.setenv("WILDSTRING_TRANSCRIBE_CACHE_DIR", str(tmp_path))
     urls = []
 
@@ -180,7 +184,11 @@ def test_downloads_are_lazy_and_cached_by_hub(monkeypatch, tmp_path, hub):
         yield httpx.Response(200, request=httpx.Request(method, url), content=body)
 
     monkeypatch.setattr(httpx, "stream", stream)
-    backend = Zonos3Backend(model_path=f"{hub}://{DEFAULT_TTS_MODEL}")
+    fake_sha = hashlib.sha256(b"GGUF").hexdigest()
+    backend = Zonos3Backend(
+        model_path=f"{hub}://{DEFAULT_TTS_MODEL}",
+        expected_sha256={"backbone-ptq.gguf": fake_sha, "zac-keep2.gguf": fake_sha},
+    )
     assert not urls
     assert set(VOICE_PRESETS) == {
         "warm_narrator",
@@ -199,7 +207,34 @@ def test_downloads_are_lazy_and_cached_by_hub(monkeypatch, tmp_path, hub):
     assert len(set(urls)) == len(urls) == 9
     host = "https://huggingface.co/" if hub == "hf" else "https://modelscope.cn/models/"
     assert all(url.startswith(f"{host}{DEFAULT_TTS_MODEL}/resolve/") for url in urls)
+    if hub == "modelscope":
+        assert all(f"/resolve/{_MODELSCOPE_REVISION}/gguf/" in url for url in urls)
+        assert all("/resolve/master/" not in url for url in urls)
     assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize("hub", ["hf", "modelscope"])
+def test_default_download_rejects_bad_gguf_checksum(monkeypatch, tmp_path, hub):
+    monkeypatch.setenv("WILDSTRING_TRANSCRIBE_CACHE_DIR", str(tmp_path))
+
+    @contextmanager
+    def stream(method, url, *, follow_redirects, timeout):
+        yield httpx.Response(200, request=httpx.Request(method, url), content=b"GGUFbad")
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    backend = Zonos3Backend(model_path=f"{hub}://{DEFAULT_TTS_MODEL}")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        backend._asset("backbone-ptq.gguf")
+    assert not (backend.directory / "backbone-ptq.gguf").exists()
+    assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize("with_cancel_event", [False, True])
+def test_subprocess_timeout_kills_hung_cli(backend, with_cancel_event):
+    backend.timeout_sec = 0.2
+    backend.cancel_event = Event() if with_cancel_event else None
+    with pytest.raises(EbookTtsTimeoutError):
+        backend._run([sys.executable, "-c", "import time; time.sleep(5)"])
 
 
 @pytest.mark.parametrize(
@@ -235,7 +270,7 @@ def test_cancel_before_download_or_during_cli(backend, monkeypatch):
 
 
 def test_failed_cli_does_not_echo_text(backend, monkeypatch):
-    monkeypatch.setattr(backend, "_run", lambda _: 1)
+    monkeypatch.setattr(backend, "_run", lambda *_, **__: 1)
     with pytest.raises(KeyError):
         backend.synthesize("private", "../invalid")
     with pytest.raises(RuntimeError) as error:

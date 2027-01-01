@@ -27,7 +27,11 @@ from wildstring_transcribe import (
     __version__,
 )
 from wildstring_transcribe.ebook_translate import DEFAULT_TRANSLATION_MODEL, HyMt3TranslatorBackend
-from wildstring_transcribe.ebook_tts import DEFAULT_TTS_MODEL, Zonos3Backend
+from wildstring_transcribe.ebook_tts import (
+    DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    DEFAULT_TTS_MODEL,
+    Zonos3Backend,
+)
 from wildstring_transcribe.engines.base import ChunkTranscriber, TranscriptionEngine
 from wildstring_transcribe.engines.registry import create_engine, list_engines
 from wildstring_transcribe.exporters import export_segments_json, export_srt, export_txt
@@ -494,6 +498,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--zonos3-cli",
         default=_env_str("WILDSTRING_WORKER_ZONOS3_CLI", "zonos3-cli"),
         help="ZONOS3 GGUF executable name or path.",
+    )
+    worker_p.add_argument(
+        "--zonos3-timeout-sec",
+        type=float,
+        default=_env_float("WILDSTRING_WORKER_ZONOS3_TIMEOUT_SEC", DEFAULT_SUBPROCESS_TIMEOUT_SEC),
+        help="Timeout in seconds for each zonos3-cli/ffmpeg subprocess (default: %(default)s).",
     )
     worker_p.add_argument(
         "--translation-model",
@@ -1083,7 +1093,11 @@ def _cmd_worker(
             if not cli:
                 raise SystemExit("ebook_tts requires zonos3-cli on PATH or --zonos3-cli PATH")
             ebook_tts = Zonos3Backend(
-                model, cli=cli, model_path=args.tts_model_path, device=args.device
+                model,
+                cli=cli,
+                model_path=args.tts_model_path,
+                device=args.device,
+                timeout_sec=args.zonos3_timeout_sec,
             )
         if "ebook_translate" in job_types:
             model = ebook_model_id(args.translation_model)
