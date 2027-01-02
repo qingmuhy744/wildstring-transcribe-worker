@@ -493,10 +493,12 @@ class ClaimedJob:
                 extract_voiceprints=False,
             )
             if job_type == "ebook_tts":
-                from wildstring_transcribe.ebook_tts import VOICE_PRESETS
+                from wildstring_transcribe.ebook_tts import BUNDLED_VOICE_IDS, VOICE_PRESETS
 
                 voice = data.get("voice_id")
-                if not isinstance(voice, str) or voice not in VOICE_PRESETS:
+                if not isinstance(voice, str) or (
+                    voice not in VOICE_PRESETS and voice not in BUNDLED_VOICE_IDS
+                ):
                     raise ValueError("Invalid ebook_tts voice_id")
                 job.voice_id = voice
                 job.tts_model = ebook_model_id(data.get("tts_model"))

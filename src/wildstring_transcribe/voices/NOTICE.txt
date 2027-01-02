@@ -1,0 +1,21 @@
+Chinese speaker embeddings for ZONOS3-Mini
+
+These four files were computed with the ZONOS3-Mini speaker encoder from
+recordings in ATH-MaaS/CSEMOTIONS, licensed under the Apache License, Version 2.0.
+Each file contains 192 float32 values. No source audio is included.
+
+  zh_male_1.npy     male005
+  zh_male_2.npy     male004
+  zh_female_1.npy   female005
+  zh_female_2.npy   female004
+
+Dataset
+https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS
+
+Embeddings copied unchanged from kyoro1123/baybook
+https://github.com/kyoro1123/baybook/tree/08f3acbe16ff38150d1826379477c64141d25bfe/app/src/main/assets/voices
+
+Upstream attribution
+https://github.com/kyoro1123/baybook/blob/08f3acbe16ff38150d1826379477c64141d25bfe/app/src/main/assets/licenses/voices-NOTICE.txt
+
+The Apache License, Version 2.0 is included in the distribution's LICENSE file.

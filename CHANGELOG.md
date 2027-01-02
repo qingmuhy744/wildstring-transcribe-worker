@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Bundle four Mandarin voices from ATH-MaaS/CSEMOTIONS for `ebook_tts`. Worker Protocol v1 now accepts 12 standard voice IDs. Local files can override any of them.
+
 ## [0.1.5] - 2027-01-01
 
 - Add opt-in `ebook_tts` (ZONOS3-0.1B narration with 8 voice presets, `--zonos3-timeout-sec` default `120s`, and pinned ModelScope revision + GGUF SHA-256 verification) and `ebook_translate` (Hy-MT3 translation) capabilities to Worker Protocol v1 for WildString `v0.14.0+`.

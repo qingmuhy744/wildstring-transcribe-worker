@@ -13,6 +13,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from threading import Event
 from typing import Protocol, runtime_checkable
@@ -49,6 +50,7 @@ VOICE_PRESETS = {
     "clear_reader": "English/Imogen_en-British_F_1.embedding.npy",
     "soft_reader": "English/Willow_en-asrm_F_1.embedding.npy",
 }
+BUNDLED_VOICE_IDS = frozenset({"zh_male_1", "zh_male_2", "zh_female_1", "zh_female_2"})
 
 
 class EbookAudioTooLarge(ValueError):
@@ -198,11 +200,19 @@ class Zonos3Backend:
         return path
 
     def _speaker(self, voice_id: str) -> str:
-        preset = VOICE_PRESETS[voice_id]
-        path = self.directory / "voices" / f"{voice_id}.npy"
-        if not path.is_file():
-            path = self._asset(f"voices/{preset}")
-        data = path.read_bytes()
+        if not re.fullmatch(r"[\w-][\w.-]*", voice_id):
+            raise KeyError(voice_id)
+        filename = f"{voice_id}.npy"
+        local = self.directory / "voices" / filename
+        if local.is_file():
+            data = local.read_bytes()
+        elif voice_id in BUNDLED_VOICE_IDS:
+            bundled = resources.files("wildstring_transcribe") / "voices" / filename
+            if not bundled.is_file():
+                raise FileNotFoundError(f"Missing bundled ZONOS3 voice: {filename}")
+            data = bundled.read_bytes()
+        else:
+            data = self._asset(f"voices/{VOICE_PRESETS[voice_id]}").read_bytes()
         if len(data) != 896:
             raise ValueError("Expected an 896-byte ZONOS3 speaker embedding")
         vector = np.load(io.BytesIO(data), allow_pickle=False)

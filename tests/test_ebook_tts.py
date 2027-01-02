@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
+from importlib import resources
 from pathlib import Path
 from threading import Event, Timer
 from unittest.mock import Mock
@@ -20,6 +22,7 @@ import soundfile as sf
 
 from wildstring_transcribe.ebook_tts import (
     _MODELSCOPE_REVISION,
+    BUNDLED_VOICE_IDS,
     DEFAULT_TTS_MODEL,
     VOICE_PRESETS,
     EbookAudioTooLarge,
@@ -38,6 +41,12 @@ def _npy(vector: np.ndarray) -> bytes:
 
 
 VOICE = _npy(np.linspace(-1, 1, 192, dtype=np.float32))
+BUNDLED_SHA256 = {
+    "zh_male_1": "5f12f91a183611f00af0539cc7862da5f2f4cd06e57c95e593bf88cea1834d14",
+    "zh_male_2": "4ce3c7fbeb5056c34ae838836affb407cbd5acc8dd37ac7e2f3f1c3221fd5f07",
+    "zh_female_1": "293a8f332710afb6009349d88afb58723dd48ab613e66a9957cacebcf07a4a68",
+    "zh_female_2": "2b8c5311bcf5e1798676c3063953130159d9cd873d15974e3c13465b2c5b40c1",
+}
 WAV_HEADER = b"RIFF" + bytes(4) + b"WAVE" + bytes(32)
 OGG_PAGE = b"OggS\x00" + bytes(21)
 
@@ -156,6 +165,42 @@ def test_local_voices_and_private_cli_smooth_wav(monkeypatch, backend, requests,
     backend.unload()
 
 
+def test_bundled_voice_files():
+    assert BUNDLED_VOICE_IDS == BUNDLED_SHA256.keys()
+    voices = resources.files("wildstring_transcribe") / "voices"
+    for voice_id, expected in BUNDLED_SHA256.items():
+        data = (voices / f"{voice_id}.npy").read_bytes()
+        assert len(data) == 896
+        assert np.lib.format.read_magic(io.BytesIO(data)) in {(1, 0), (2, 0)}
+        vector = np.load(io.BytesIO(data), allow_pickle=False)
+        assert vector.shape == (192,) and vector.dtype.str == "<f4"
+        assert np.isfinite(vector).all() and vector.any()
+        assert hashlib.sha256(data).hexdigest() == expected
+
+
+@pytest.mark.parametrize("voice_id", BUNDLED_SHA256)
+def test_synthesize_bundled_voice_and_local_override(monkeypatch, backend, requests, voice_id):
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    backend.synthesize("第一段。", voice_id)
+    (backend.directory / "voices" / f"{voice_id}.npy").write_bytes(VOICE)
+    backend.synthesize("第二段。", voice_id)
+    bundled, custom = [base64.b64decode(req["speaker_embedding_base64"]) for _, req in requests]
+    assert hashlib.sha256(bundled).hexdigest() == BUNDLED_SHA256[voice_id]
+    assert custom == VOICE
+
+
+def test_nonstandard_voice_requires_local_file(monkeypatch, backend, requests):
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    with pytest.raises(KeyError, match="alice"):
+        backend.synthesize("一段话。", "alice")
+    (backend.directory / "alice.npy").write_bytes(VOICE)
+    with pytest.raises(KeyError):
+        backend.synthesize("一段话。", "../alice")
+    (backend.directory / "voices/alice.npy").write_bytes(VOICE)
+    backend.synthesize("一段话。", "alice")
+    assert base64.b64decode(requests[0][1]["speaker_embedding_base64"]) == VOICE
+
+
 def test_real_ffmpeg_opus_round_trip(backend, requests):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or b"libopus" not in subprocess.check_output(
@@ -172,8 +217,6 @@ def test_real_ffmpeg_opus_round_trip(backend, requests):
 
 @pytest.mark.parametrize("hub", ["hf", "modelscope"])
 def test_downloads_are_lazy_and_cached_by_hub(monkeypatch, tmp_path, hub):
-    import hashlib
-
     monkeypatch.setenv("WILDSTRING_TRANSCRIBE_CACHE_DIR", str(tmp_path))
     urls = []
 
@@ -189,6 +232,8 @@ def test_downloads_are_lazy_and_cached_by_hub(monkeypatch, tmp_path, hub):
         model_path=f"{hub}://{DEFAULT_TTS_MODEL}",
         expected_sha256={"backbone-ptq.gguf": fake_sha, "zac-keep2.gguf": fake_sha},
     )
+    for voice in BUNDLED_VOICE_IDS:
+        backend._speaker(voice)
     assert not urls
     assert set(VOICE_PRESETS) == {
         "warm_narrator",
@@ -271,8 +316,6 @@ def test_cancel_before_download_or_during_cli(backend, monkeypatch):
 
 def test_failed_cli_does_not_echo_text(backend, monkeypatch):
     monkeypatch.setattr(backend, "_run", lambda *_, **__: 1)
-    with pytest.raises(KeyError):
-        backend.synthesize("private", "../invalid")
     with pytest.raises(RuntimeError) as error:
         backend.synthesize("private", "warm_narrator")
     assert "private" not in str(error.value)
