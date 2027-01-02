@@ -2,20 +2,27 @@
 
 import base64
 import json
+import shutil
 import sys
 import threading
+from importlib import resources
+from pathlib import Path
 from unittest.mock import Mock
 
 import httpx
+import numpy as np
 import pytest
+import soundfile as sf
 
 from wildstring_transcribe import cli, worker
 from wildstring_transcribe.ebook_translate import DEFAULT_TRANSLATION_MODEL, EbookTranslationTooLong
 from wildstring_transcribe.ebook_tts import (
+    BUNDLED_VOICE_IDS,
     DEFAULT_TTS_MODEL,
     EbookAudioTooLarge,
     EbookTtsTimeoutError,
     TtsAudioOutput,
+    Zonos3Backend,
 )
 from wildstring_transcribe.runtime import WorkerRuntime
 from wildstring_transcribe.schemas import EBOOK_JOB_TYPES, ClaimedJob
@@ -140,6 +147,47 @@ def test_wire_contract_and_retry_after_lost_response(backends):
     backends["ebook_translator"].translate.assert_called_once_with(TRANSLATE["text"], "zh-CN")
 
 
+@pytest.mark.parametrize("voice_id", sorted(BUNDLED_VOICE_IDS))
+@pytest.mark.parametrize("override", [False, True])
+def test_worker_narrates_with_bundled_or_local_voice(tmp_path, monkeypatch, voice_id, override):
+    backend = Zonos3Backend(model_path=str(tmp_path))
+    for name in ("backbone-ptq.gguf", "zac-keep2.gguf"):
+        (tmp_path / name).write_bytes(b"GGUF")
+    filename = f"{voice_id}.npy"
+    if override:
+        (tmp_path / "voices").mkdir()
+        voice = tmp_path / "voices" / filename
+        np.save(voice, np.ones(192, dtype="<f4"))
+    else:
+        voice = resources.files("wildstring_transcribe") / "voices" / filename
+
+    speakers = []
+    actions = []
+
+    def fake_cli(command, *, timeout_sec):
+        if "--request" in command:
+            path = Path(command[command.index("--request") + 1])
+            body = json.loads(path.read_text(encoding="utf-8"))
+            speakers.append(base64.b64decode(body["speaker_embedding_base64"]))
+        else:
+            sf.write(command[command.index("--generate") + 2], np.zeros(4410), 44100)
+        return 0
+
+    def handler(request):
+        action = request.url.path.rsplit("/", 1)[1]
+        actions.append(action)
+        if action == "claim":
+            return httpx.Response(200, json=TTS | {"voice_id": voice_id})
+        return httpx.Response(200)
+
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(backend, "_run", fake_cli)
+    cfg = WorkerConfig(SERVER, "test", "pc", job_types=("ebook_tts",), once=True)
+    assert run_worker_loop(cfg, client_with(handler), None, CPU, ebook_tts=backend) == 0
+    assert actions == ["claim", "progress", "complete"]
+    assert speakers == [voice.read_bytes()]
+
+
 @pytest.mark.parametrize("mode", ["priority_only", "prefetch_only", "before_prefetch"])
 def test_temporary_claim_omits_ebook_capabilities(mode):
     types = ["transcribe", "audiobook"] if mode == "prefetch_only" else ["lyrics_align"]
@@ -169,6 +217,7 @@ def test_temporary_claim_omits_ebook_capabilities(mode):
     ("job", "key", "value"),
     [
         (TTS, "voice_id", "alice"),
+        (TTS, "voice_id", "zh_male_3"),
         (TTS, "voice_id", []),
         (TTS, "tts_model", None),
         (TTS, "text", " \t"),

@@ -194,14 +194,20 @@ Book and music grants in WildString still apply. Use WildString v0.9.1-alpha.9 o
 
 Use this source checkout with WildString v0.14.0 or later. Grant the node access to the relevant book libraries. Each job discloses one paragraph to the node. Enable either or both jobs explicitly with `--job-types` or `WILDSTRING_WORKER_JOB_TYPES`. The default `auto` and the voiceprint-only container leave both disabled.
 
-**Narration** uses the upstream [ZONOS3 GGUF runtime](https://github.com/Zyphra/ZONOS3-Mini/tree/main/servers/ggml). Build its `zonos3-cli` target with the ggml and zyphra-textnorm submodules, CMake, C++ and Rust. Put the executable on PATH or pass `--zonos3-cli /path/to/zonos3-cli`. The first request downloads the two GGUF files and selected voice from [Zyphra/ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini/tree/main/gguf) into the worker model cache. FFmpeg with `libopus` gives compact Opus audio. WAV is the fallback.
+**Narration** uses the upstream [ZONOS3 GGUF runtime](https://github.com/Zyphra/ZONOS3-Mini/tree/main/servers/ggml). Build its `zonos3-cli` target with the ggml and zyphra-textnorm submodules, CMake, C++ and Rust. Put the executable on PATH or pass `--zonos3-cli /path/to/zonos3-cli`. The first request downloads the two GGUF files from [Zyphra/ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini/tree/main/gguf) into the worker model cache. FFmpeg with `libopus` gives compact Opus audio. WAV is the fallback.
 
 ```bash
 uv run --frozen wildstring-transcribe worker --job-types ebook_tts
 uv run --frozen wildstring-transcribe worker --job-types ebook_tts --tts-model-path /models/zonos3/gguf
 ```
 
-`--tts-model-path` accepts `hf://org/repo`, `modelscope://org/repo` or a directory containing `backbone-ptq.gguf`, `zac-keep2.gguf` and the upstream `voices/` tree. Downloads for the default `Zyphra/ZONOS3-Mini` repo pin both Hugging Face and ModelScope revisions and verify the GGUF SHA-256 digests before moving files into place. Each `zonos3-cli` / `ffmpeg` subprocess is bounded by `--zonos3-timeout-sec` (default `120` seconds). If a mixed worker connects to an older WildString server that returns HTTP 422 `invalid_worker_job_types`, it drops unsupported ebook types (and then `text_embed` if needed) so audio jobs continue without stalling; ebook-only workers fail fast with a protocol upgrade error. For offline use, provision all eight [speaker files](docs/worker-protocol-v1.md#39-ebook_tts-电子书段落朗读). A local `voices/<voice_id>.npy` overrides its preset. Keep voice files identical across nodes and clients for a given model ID. The CLI uses its native default device in auto mode. Use `--device cuda` with a CUDA build or `--device cpu` for CPU inference.
+`--tts-model-path` accepts `hf://org/repo`, `modelscope://org/repo` or a directory containing `backbone-ptq.gguf`, `zac-keep2.gguf` and any required upstream voice files. Downloads for the default `Zyphra/ZONOS3-Mini` repo pin both Hugging Face and ModelScope revisions and verify the GGUF SHA-256 digests before moving files into place. Each `zonos3-cli` / `ffmpeg` subprocess is bounded by `--zonos3-timeout-sec` (default `120` seconds). If a mixed worker connects to an older WildString server that returns HTTP 422 `invalid_worker_job_types`, it drops unsupported ebook types (and then `text_embed` if needed) so audio jobs continue without stalling; ebook-only workers fail fast with a protocol upgrade error. The CLI uses its native default device in auto mode. Use `--device cuda` with a CUDA build or `--device cpu` for CPU inference.
+
+**Voices** in this checkout extend the 8 Zyphra presets in v0.1.5 to [12 standard voice IDs](docs/worker-protocol-v1.md#39-ebook_tts-电子书段落朗读). Upgrade all narration workers before dispatching the new IDs. The worker uses the first matching file in this order.
+
+1. A local `voices/<voice_id>.npy` in the GGUF directory overrides any standard voice. Keep overrides identical across nodes and clients using the same model ID.
+2. The package includes four Mandarin voices from CSEMOTIONS. Use `zh_male_1` and `zh_female_1` for literary narration or `zh_male_2` and `zh_female_2` for broadcast reading. They require no separate voice download.
+3. For the eight Zyphra presets, the worker loads the corresponding file under `gguf/voices/` and downloads it on demand when using a model hub. For offline use, provision the two GGUF files and the Zyphra voices you plan to use.
 
 **Translation** loads [Hy-MT3-1.8B](https://huggingface.co/tencent/Hy-MT3-1.8B) on the first request with the existing `hf` extra. Use `--translation-model-path` for local Transformers weights. Alternatively, point `--translation-base-url` at a trusted OpenAI-compatible chat server such as a local GGUF server. The endpoint receives the paragraph and takes precedence over local weights. It receives no Worker token. Use a server that accepts unauthenticated requests from this node.
 
@@ -284,5 +290,7 @@ uv run pytest -v
 ## License
 
 [Apache-2.0](LICENSE)
+
+The four bundled Mandarin speaker embeddings come from [ATH-MaaS/CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS) (Apache-2.0). See the [third-party notice](src/wildstring_transcribe/voices/NOTICE.txt) for the source speakers and pinned Baybook revision.
 
 Thanks to [kyoro1123/baybook](https://github.com/kyoro1123/baybook) ([GPL-3.0](https://github.com/kyoro1123/baybook/blob/main/LICENSE)) for inspiring the ZONOS3-Mini and Hy-MT3 1.8B reading workflow across devices and compute nodes, especially the handling of punctuation and natural pauses.

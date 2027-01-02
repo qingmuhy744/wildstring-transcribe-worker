@@ -423,18 +423,29 @@ WildString v0.14.0 起，读者和节点都需要目标书库的授权。朗读�
 
 `text` 是服务端清洗后的单个非空段落，无需下载音频。无效载荷（包括未知音色、空正文、缺失或不匹配的模型）走同任务 `/fail`，传 `error_code="invalid_ebook_tts_job"` 和 `retryable=false`。有效任务以 `stage="synthesizing"` 发送 `/progress` 并定期续租，使用 §3.3 的非阻塞顶层 `telemetry`。
 
-**标准声纹**采用 [ZONOS3-Mini 固定版本的 gguf/voices](https://huggingface.co/Zyphra/ZONOS3-Mini/tree/8843977b1f3340c2bd8d7082692809ad5189e33c/gguf/voices)。以下路径相对该目录。每个文件是 896 字节的 NPY，含 128 字节文件头和 192 个小端 float32 值。节点和客户端可用相同文件复现说话人条件。自定义声纹应使用独立模型 ID，并在所有同模型节点同步。
+**标准声纹**共 12 款。Worker v0.1.5 只接受原有 8 款 Zyphra 音色。派发新增的 4 款中文音色前，需先升级所有可能领取该模型任务的朗读节点。协议版本和任务字段保持不变。
 
-| voice_id | 声纹文件 |
-| --- | --- |
-| `warm_narrator` | `Mandarin Chinese/Haoran_zh-energetic_M_1.embedding.npy` |
-| `calm_narrator` | `English/Rupert_en-British_M_1.embedding.npy` |
-| `bright_narrator` | `Mandarin Chinese/Meilin_zh-energetic_F_1.embedding.npy` |
-| `deep_narrator` | `English/Wyatt_en-American_M_1.embedding.npy` |
-| `gentle_storyteller` | `English/Savannah_en-American_F_1.embedding.npy` |
-| `lively_storyteller` | `English/Jett_en-energetic_M_1.embedding.npy` |
-| `clear_reader` | `English/Imogen_en-British_F_1.embedding.npy` |
-| `soft_reader` | `English/Willow_en-asrm_F_1.embedding.npy` |
+| `voice_id` | 来源与音色 | 声纹文件 |
+| --- | --- | --- |
+| `zh_male_1` | CSEMOTIONS · `male005` · 文学男声 | `zh_male_1.npy` |
+| `zh_male_2` | CSEMOTIONS · `male004` · 播报男声 | `zh_male_2.npy` |
+| `zh_female_1` | CSEMOTIONS · `female005` · 文学女声 | `zh_female_1.npy` |
+| `zh_female_2` | CSEMOTIONS · `female004` · 播报女声 | `zh_female_2.npy` |
+| `warm_narrator` | Zyphra | `Mandarin Chinese/Haoran_zh-energetic_M_1.embedding.npy` |
+| `calm_narrator` | Zyphra | `English/Rupert_en-British_M_1.embedding.npy` |
+| `bright_narrator` | Zyphra | `Mandarin Chinese/Meilin_zh-energetic_F_1.embedding.npy` |
+| `deep_narrator` | Zyphra | `English/Wyatt_en-American_M_1.embedding.npy` |
+| `gentle_storyteller` | Zyphra | `English/Savannah_en-American_F_1.embedding.npy` |
+| `lively_storyteller` | Zyphra | `English/Jett_en-energetic_M_1.embedding.npy` |
+| `clear_reader` | Zyphra | `English/Imogen_en-British_F_1.embedding.npy` |
+| `soft_reader` | Zyphra | `English/Willow_en-asrm_F_1.embedding.npy` |
+
+节点先查找 GGUF 目录下的 `voices/<voice_id>.npy`。同名本地文件可覆盖任一标准声纹。没有覆盖文件时，按表中来源读取。
+
+- 4 款中文声纹随 Worker 包内置于 `wildstring_transcribe/voices/`，使用 [ATH-MaaS/CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS)（Apache-2.0）录音提取，无需另行下载声纹。来源提交和说话人编号见[第三方声明](../src/wildstring_transcribe/voices/NOTICE.txt)。
+- 8 款 Zyphra 声纹的路径相对 [ZONOS3-Mini 固定版本的 gguf/voices](https://huggingface.co/Zyphra/ZONOS3-Mini/tree/8843977b1f3340c2bd8d7082692809ad5189e33c/gguf/voices)。使用模型仓库时按需下载，离线部署时需预置所选文件。
+
+每份声纹是 896 字节的 NPY，含 128 字节文件头和 192 个小端 float32 值。自定义声纹应使用独立模型 ID，并在所有同模型节点和客户端同步。覆盖文件不会扩展协议接受的 `voice_id` 范围。
 
 **完成请求**带 `Idempotency-Key: cj_1:complete:company-pc`。以下 Base64 已截短，仅示意字段。
 
